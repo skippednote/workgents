@@ -1,9 +1,9 @@
 {
-  "version": "0.1.0",
+  "version": "0.1.1",
   "assets": {
-    "aarch64-darwin": {"url": "https://github.com/skippednote/workgents/releases/download/v0.1.0/workgents-aarch64-apple-darwin.tar.xz", "hash": "sha256-dXS478u+S1MtMk3wmtKGWa+tMEwJWz1/0772LRnOUlA="},
-    "x86_64-darwin": {"url": "https://github.com/skippednote/workgents/releases/download/v0.1.0/workgents-x86_64-apple-darwin.tar.xz", "hash": "sha256-cXUUcALIYQWn3SxpxDB2kcRaF0eX4VjAXi03F+PmzTo="},
-    "aarch64-linux": {"url": "https://github.com/skippednote/workgents/releases/download/v0.1.0/workgents-aarch64-unknown-linux-gnu.tar.xz", "hash": "sha256-mYzLcpPQ87nfbhw0OvYKN0MGZFl9LL5bFrQq4c/l8Tc="},
-    "x86_64-linux": {"url": "https://github.com/skippednote/workgents/releases/download/v0.1.0/workgents-x86_64-unknown-linux-gnu.tar.xz", "hash": "sha256-PZuwHi34vVOG6X1zLPzPq9ClKwIX4cFoDO0w4hWdhXU="}
+    "aarch64-darwin": {"url": "https://github.com/skippednote/workgents/releases/download/v0.1.1/workgents-aarch64-apple-darwin.tar.xz", "hash": "sha256-bsg3qp4JWCGzx0XA0mP4phCAu0ihdqel0zXl4x1bzIU="},
+    "x86_64-darwin": {"url": "https://github.com/skippednote/workgents/releases/download/v0.1.1/workgents-x86_64-apple-darwin.tar.xz", "hash": "sha256-QrF2kVZti8Ai8PMbYQkuqp7bZ2qsddnqNsOQ/YO89bQ="},
+    "aarch64-linux": {"url": "https://github.com/skippednote/workgents/releases/download/v0.1.1/workgents-aarch64-unknown-linux-gnu.tar.xz", "hash": "sha256-PG/5BnspJv1RvPgpMa1lFcYht1WtdTU80qDIYzTahOU="},
+    "x86_64-linux": {"url": "https://github.com/skippednote/workgents/releases/download/v0.1.1/workgents-x86_64-unknown-linux-gnu.tar.xz", "hash": "sha256-IT1/gCqyYFufnqAayFp3y+4+LbZ9WKSUzspNU0qBQC8="}
   }
 }
