@@ -36,6 +36,15 @@ Install Git, a recent stable Rust toolchain, [Rex](https://www.superlogical.com/
 cargo run --locked
 ```
 
+To install it as a global binary with Nix (flakes enabled):
+
+```sh
+nix profile install github:skippednote/workgents
+nix profile upgrade workgents   # later, to pick up new commits
+```
+
+Or run it once without installing: `nix run github:skippednote/workgents`.
+
 To configure and run the app:
 
 ```sh
