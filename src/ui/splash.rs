@@ -180,6 +180,7 @@ mod tests {
             runs: Vec::new(),
             sessions: Vec::new(),
             rex_error: None,
+            ..Snapshot::default()
         });
         assert!(screen(&mut app, 80, 24).contains("0 sessions · 0 runs"));
 

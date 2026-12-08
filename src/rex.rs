@@ -76,6 +76,22 @@ struct CreatedWindow {
     block_ids: Vec<String>,
 }
 
+/// One OSC 7501 program-status record, as Rex stores it for a block.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct StatusRecord {
+    pub state: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub msg: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StatusList {
+    #[serde(default)]
+    records: Vec<StatusRecord>,
+}
+
 #[derive(Deserialize)]
 struct Process {
     last_exit: Option<ProcessExit>,
@@ -250,6 +266,25 @@ impl Rex {
             "block call process",
         )?;
         Ok(process.exit())
+    }
+
+    /// What the program in a block last reported about itself (working, blocked, …).
+    pub fn program_status(&self, session: &str, block: &str) -> Result<Vec<StatusRecord>> {
+        require_id(session, "session")?;
+        require_id(block, "block")?;
+        let list: StatusList = read_json(
+            self.command().args([
+                "block",
+                "call",
+                "-s",
+                session,
+                "-b",
+                block,
+                "program_status",
+            ]),
+            "block call program_status",
+        )?;
+        Ok(list.records)
     }
 
     pub fn focus_window(&self, session: &str, window: &str) -> Result<()> {
@@ -500,6 +535,20 @@ mod tests {
     const SESSION: &str = "session:00000000-0000-0000-0000-000000000001";
     const WINDOW: &str = "window:00000000-0000-0000-0000-000000000002";
     const BLOCK: &str = "block:00000000-0000-0000-0000-000000000003";
+
+    #[test]
+    fn parses_program_status_records() {
+        let list: StatusList = serde_json::from_value(json!({"records": [
+            {"state": "blocked", "kind": "permission", "app": "claude-code", "msg": "Allow?", "updated_at": "2026-12-08T23:32:02+05:30"},
+            {"state": "working"}
+        ]}))
+        .unwrap();
+        assert_eq!(list.records.len(), 2);
+        assert_eq!(list.records[0].kind.as_deref(), Some("permission"));
+        assert_eq!(list.records[1].msg, None);
+        let empty: StatusList = serde_json::from_value(json!({})).unwrap();
+        assert!(empty.records.is_empty());
+    }
 
     #[test]
     fn parses_session_list_and_window_layout() {

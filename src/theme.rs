@@ -133,6 +133,8 @@ pub struct UiConfig {
     /// Capture the mouse for clicks and scrolling. Off restores the terminal's own text
     /// selection without holding a modifier key.
     pub mouse: bool,
+    /// A macOS notification when an agent starts waiting on you.
+    pub notify: bool,
     pub colors: ColorOverrides,
 }
 
@@ -142,6 +144,7 @@ impl Default for UiConfig {
             theme: ThemeName::default(),
             transparent: false,
             mouse: true,
+            notify: true,
             colors: ColorOverrides::default(),
         }
     }

@@ -141,7 +141,7 @@ The executable must be in an absolute directory on `PATH` or specified by absolu
 | Screen | Keys |
 | --- | --- |
 | **1 Projects** | `Tab` or `←`/`→` to switch panes, `↑`/`↓` to move, `/` to search, `b` to switch between Onboarded and Browse Jira, `o` to add or remove the selected project, `m` to map its repo, `w` to toggle My issues, `c` to cycle status, `t` to cycle issue type, `f` to cycle sprint/backlog, `F` to reset Jira filters, `Enter` to expand or collapse a branch, `v` to switch Tree/Flat, `Space` to mark issues, `i` to read the selected issue's full summary, `a` to cycle agent, `l` to launch. |
-| **2 Sessions** | View agent runs and their history. `↑`/`↓` to select a run, `PgUp`/`PgDn` for details, `Enter` to focus the tab, `Ctrl+C` to send an interrupt, `x` to close the tab, `a` to choose an agent, `t` to retry an ended run, `d` to remove an ended run's worktree. |
+| **2 Sessions** | View agent runs and their history. `↑`/`↓` to select a run, `PgUp`/`PgDn` for details, `Enter` to focus the tab, `Ctrl+C` to send an interrupt, `x` to close the tab, `a` to choose an agent, `t` to retry an ended run, `d` to remove an ended run's worktree, `D` to remove every finished worktree with nothing unmerged. |
 | **3 Rex** | Control live Rex sessions and tabs tracked by Workgents. `Tab` or `←`/`→` switches panes, `Enter` focuses the selected session or tab, and `x` requests a close. |
 | **Any** | `T` opens the theme picker, `s` opens Jira setup, `r` refreshes the current view, `?` opens help and recent status, and `y` confirms a close (`n` or `Esc` cancels). `q` quits without closing agents (wait for queued actions to finish); `Q` quits immediately. |
 
@@ -186,6 +186,14 @@ selection = "#3b4252"
 ```
 
 The keys are `background`, `foreground`, `accent`, `accent2` (second stop of the splash gradient), `muted`, `faint`, `border`, `ok`, `warn`, `err`, `info`, `selection`, `selection_text` and `pill_text`. Colors are exact when `COLORTERM` is `truecolor` or `24bit`, and mapped to the nearest of 256 colors otherwise. Setting `NO_COLOR` always uses `mono`.
+
+## Agents that need you
+
+Agents report their state to Rex (the [program status protocol](https://www.superlogical.com/rex/docs/build/program-status)), and Claude Code does this already. **2 Sessions** shows it in the STATE column: **NEEDS YOU** when the agent asks for permission or an answer, WAITING when it is idle at its prompt, DONE or ERROR when it finishes, and WORKING otherwise. The inspector shows the agent's own message, the header shows how many agents need you from any page (click it to jump to Sessions), and macOS shows a notification when an agent starts waiting. Set `[ui] notify = false` to turn the notifications off.
+
+## Branch progress
+
+Every 15 seconds Workgents compares each surviving worktree with its project's base ref. The GIT column shows commits ahead (`↑3`) and uncommitted files (`✎2`), or `clean` when removing the worktree would lose nothing. The inspector adds the diff size (`+120 −34 in 7 files`) and how far the base has moved. `D` removes every ended run's worktree that is `clean`, behind one confirmation, and Git still refuses anything with changes.
 
 ## History and safety
 

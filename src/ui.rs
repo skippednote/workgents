@@ -361,7 +361,9 @@ pub fn run(mut engine: Engine) -> anyhow::Result<()> {
                 if app.snapshot.as_ref() == Some(snapshot) {
                     continue;
                 }
-                dirty |= app.page != Page::Projects;
+                // The header's "need you" badge shows on every page.
+                dirty |= app.page != Page::Projects
+                    || app.snapshot.as_ref().map(|s| &s.agents) != Some(&snapshot.agents);
             } else {
                 dirty = true;
             }
@@ -1481,8 +1483,53 @@ impl App {
                 self.detail_offset = self.detail_offset.saturating_add(self.detail_page)
             }
             KeyCode::Enter | KeyCode::Char('x' | 't' | 'd') => self.job_action(engine, code),
+            KeyCode::Char('D') => self.confirm_bulk_cleanup(),
             _ => {}
         }
+    }
+
+    /// Ended runs whose worktree has no commits beyond the base and no local changes,
+    /// one per worktree.
+    fn disposable_runs(&self) -> Vec<(u64, String)> {
+        let Some(snapshot) = &self.snapshot else {
+            return Vec::new();
+        };
+        let mut seen = BTreeSet::new();
+        let busy: BTreeSet<_> = snapshot
+            .runs
+            .iter()
+            .filter(|r| r.state.is_active())
+            .map(|r| &r.path)
+            .collect();
+        snapshot
+            .runs
+            .iter()
+            .rev()
+            .filter(|r| r.cleaned_at.is_none() && !busy.contains(&r.path))
+            .filter(|r| snapshot.git.get(&r.id).is_some_and(|g| g.disposable()))
+            .filter(|r| seen.insert(r.path.clone()))
+            .map(|r| (r.id, r.ticket.clone()))
+            .collect()
+    }
+
+    fn confirm_bulk_cleanup(&mut self) {
+        let runs = self.disposable_runs();
+        if runs.is_empty() {
+            return self.warn("No finished worktrees are free of unmerged or uncommitted work.");
+        }
+        let tickets: Vec<_> = runs.iter().map(|(_, ticket)| ticket.as_str()).collect();
+        self.overlay_offset = 0;
+        self.confirmation = Some(Confirmation {
+            title: " Remove finished worktrees? ",
+            prompt: format!(
+                "Remove {} worktree{} with no commits beyond the base and no local changes: {}. \
+                 Their Rex tabs close first; Git still refuses anything with changes.",
+                runs.len(),
+                if runs.len() == 1 { "" } else { "s" },
+                tickets.join(", ")
+            ),
+            action: Action::CleanupMany(runs.into_iter().map(|(id, _)| id).collect()),
+        });
     }
 
     fn job_action(&mut self, engine: &Engine, code: KeyCode) {

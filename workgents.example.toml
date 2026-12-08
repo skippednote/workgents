@@ -33,6 +33,7 @@ mode = "demo"
 #                      # dracula, catppuccin-mocha, tokyo-night, rose-pine, mono
 # transparent = false  # true keeps your terminal's background instead of the theme's
 # mouse = true         # false leaves mouse selection to the terminal
+# notify = true        # macOS notification when an agent starts waiting on you
 # [ui.colors]          # optional #rrggbb overrides, e.g.
 # accent = "#ebcb8b"
 

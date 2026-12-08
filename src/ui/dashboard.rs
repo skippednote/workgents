@@ -41,6 +41,7 @@ const SESSIONS: &[(&str, &str)] = &[
     ("a", "Cycle agent preset"),
     ("t", "Retry an ended run"),
     ("d", "Remove an ended run's worktree"),
+    ("D", "Remove every finished worktree with nothing unmerged"),
 ];
 
 const REX: &[(&str, &str)] = &[
@@ -254,6 +255,21 @@ impl App {
             } else {
                 ("●".into(), t.ok)
             };
+        let waiting = self.snapshot.as_ref().map_or(0, |s| {
+            s.agents.values().filter(|agent| agent.needs_you()).count()
+        });
+        // Clicking the badge opens Sessions, where the waiting runs are.
+        let badge = if waiting > 0 {
+            vec![
+                Span::styled("2", t.key),
+                Span::styled(
+                    format!(" ⚑ {waiting} need you   "),
+                    t.warn.add_modifier(Modifier::BOLD),
+                ),
+            ]
+        } else {
+            Vec::new()
+        };
         let connection = vec![
             Span::styled(dot, dot_style),
             Span::styled(format!(" {}", self.jira_config.label()), t.muted),
@@ -276,14 +292,26 @@ impl App {
         ];
         let room = usize::from(area.width).saturating_sub(left.width() + 3);
         let width = |spans: &[Span<'_>]| spans.iter().map(Span::width).sum::<usize>();
-        // Keep the agent first, then add the connection and global keys while they fit.
-        let mut right = Vec::new();
-        for part in [agent, connection, keys] {
-            if width(&right) + width(&part) <= room {
-                right.splice(0..0, part);
+        // Fill by priority (waiting agents, the agent preset, the connection, then the
+        // global keys), but lay out left to right as keys, badge, connection, agent.
+        let parts = [keys, badge, connection, agent];
+        let mut used = 0;
+        let mut keep = [false; 4];
+        for i in [1, 3, 2, 0] {
+            let w = width(&parts[i]);
+            if w > 0 && used + w <= room {
+                used += w;
+                keep[i] = true;
             }
         }
-        let right = Line::from(right);
+        let right = Line::from(
+            parts
+                .into_iter()
+                .zip(keep)
+                .filter(|(_, kept)| *kept)
+                .flat_map(|(part, _)| part)
+                .collect::<Vec<_>>(),
+        );
         mouse::register_keys(row, &right, true);
         frame.render_widget(Paragraph::new(right.right_aligned()), row);
     }
@@ -472,6 +500,9 @@ impl App {
                             if run.cleaned_at.is_none() {
                                 choices.push(("d", "Clean up"));
                             }
+                        }
+                        if !self.disposable_runs().is_empty() {
+                            choices.push(("D", "Clean all"));
                         }
                     }
                     choices.extend([("↑/↓", "Move"), ("?", "Keys")]);

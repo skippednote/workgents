@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine::Run;
+use crate::engine::{AgentState, AgentStatus, GitProgress, Run};
 
 const HOURS: usize = 24;
 const SPARK: [char; 9] = ['·', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -12,6 +12,8 @@ pub(super) struct Activity {
     zero: usize,
     nonzero: usize,
     no_code: usize,
+    /// Agents waiting on the user, from the latest snapshot.
+    pub(super) waiting: usize,
 }
 
 impl Activity {
@@ -42,12 +44,22 @@ impl Activity {
     fn counts(&self, full: bool) -> Line<'static> {
         let t = theme();
         let sep = || Span::styled(" · ", t.faint);
-        let mut spans = vec![
+        let mut spans = Vec::new();
+        if self.waiting > 0 {
+            spans.extend([
+                Span::styled(
+                    format!("⚑ {} need you", self.waiting),
+                    t.warn.add_modifier(Modifier::BOLD),
+                ),
+                sep(),
+            ]);
+        }
+        spans.extend([
             Span::styled("● ", if self.active > 0 { t.info } else { t.faint }),
             Span::styled(format!("{} active", self.active), t.text),
             sep(),
             Span::styled(format!("{} ended", self.ended), t.muted),
-        ];
+        ]);
         if full {
             spans.extend([
                 sep(),
@@ -175,6 +187,43 @@ fn detail(label: &str, value: Span<'static>) -> Line<'static> {
     ])
 }
 
+fn detail_spans(label: &str, value: Vec<Span<'static>>) -> Line<'static> {
+    let mut spans = vec![Span::styled(format!("{label:<10}"), theme().muted)];
+    spans.extend(value);
+    Line::from(spans)
+}
+
+/// Icon, label and style for what an agent reported about itself.
+pub(super) fn agent_badge(status: &AgentStatus) -> (String, &'static str, Style) {
+    let t = theme();
+    match status.state {
+        AgentState::Working => (spinner().to_string(), "WORKING", t.info),
+        AgentState::Blocked => ("⚑".into(), "NEEDS YOU", t.warn.add_modifier(Modifier::BOLD)),
+        AgentState::Idle => ("◌".into(), "WAITING", t.warn),
+        AgentState::Done => ("✓".into(), "DONE", t.ok),
+        AgentState::Error => ("✗".into(), "ERROR", t.err),
+    }
+}
+
+/// `↑3 ✎2`: commits ahead and uncommitted paths; `clean` when nothing would be lost.
+fn git_summary(git: &GitProgress) -> (String, Style) {
+    let t = theme();
+    if git.disposable() {
+        return ("clean".into(), t.faint);
+    }
+    let mut text = String::new();
+    if git.ahead > 0 {
+        text.push_str(&format!("↑{}", git.ahead));
+    }
+    if git.dirty > 0 {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&format!("✎{}", git.dirty));
+    }
+    (text, if git.dirty > 0 { t.warn } else { t.info })
+}
+
 fn inspector(run: &Run, snapshot: &Snapshot, now: DateTime<Utc>) -> Vec<Line<'static>> {
     let t = theme();
     let text = |value: &str| Span::raw(clean(value));
@@ -199,6 +248,19 @@ fn inspector(run: &Run, snapshot: &Snapshot, now: DateTime<Utc>) -> Vec<Line<'st
             ),
         ),
         detail("Agent", text(&run.agent)),
+    ];
+    if let Some(status) = snapshot.agents.get(&run.id) {
+        let (icon, label, style) = agent_badge(status);
+        let mut state = vec![Span::styled(format!("{icon} {label}"), style)];
+        if let Some(kind) = &status.kind {
+            state.push(Span::styled(format!("  ·  {kind}"), t.muted));
+        }
+        lines.push(detail_spans("Now", state));
+        if let Some(msg) = &status.msg {
+            lines.push(detail("Says", Span::styled(clean(msg), t.text)));
+        }
+    }
+    lines.extend([
         Line::default(),
         heading("WORKTREE"),
         detail(
@@ -216,6 +278,66 @@ fn inspector(run: &Run, snapshot: &Snapshot, now: DateTime<Utc>) -> Vec<Line<'st
             },
         ),
         detail("Branch", text(&run.branch)),
+    ]);
+    if let Some(git) = snapshot.git.get(&run.id) {
+        let commits = if git.ahead == 0 {
+            Span::styled("none ahead of the base", t.faint)
+        } else {
+            Span::styled(
+                format!(
+                    "{} ahead{}",
+                    git.ahead,
+                    if git.behind > 0 {
+                        format!(", {} behind the base", git.behind)
+                    } else {
+                        " of the base".into()
+                    }
+                ),
+                t.info,
+            )
+        };
+        lines.push(detail("Commits", commits));
+        if git.files > 0 {
+            lines.push(detail_spans(
+                "Changes",
+                vec![
+                    Span::styled(format!("+{}", git.insertions), t.ok),
+                    Span::raw(" "),
+                    Span::styled(format!("−{}", git.deletions), t.err),
+                    Span::styled(
+                        format!(
+                            " in {} file{}",
+                            git.files,
+                            if git.files == 1 { "" } else { "s" }
+                        ),
+                        t.muted,
+                    ),
+                ],
+            ));
+        }
+        lines.push(detail(
+            "Local",
+            if git.dirty > 0 {
+                Span::styled(
+                    format!(
+                        "{} uncommitted change{}",
+                        git.dirty,
+                        if git.dirty == 1 { "" } else { "s" }
+                    ),
+                    t.warn,
+                )
+            } else {
+                Span::styled("clean", t.ok)
+            },
+        ));
+        if git.disposable() && !run.state.is_active() {
+            lines.push(detail(
+                "",
+                Span::styled("Nothing to lose · d removes it", t.faint),
+            ));
+        }
+    }
+    lines.extend([
         Line::default(),
         heading("TIMING"),
         detail("Started", text(&timestamp(&run.started_at))),
@@ -227,28 +349,39 @@ fn inspector(run: &Run, snapshot: &Snapshot, now: DateTime<Utc>) -> Vec<Line<'st
         Line::default(),
         heading("REX"),
         detail("Tab", Span::styled(rex_guidance(run, snapshot), t.muted)),
-    ];
+    ]);
     if let Some(note) = &run.note {
         lines.push(detail("Note", text(note)));
     }
     lines
 }
 
-fn history_row(run: Option<&Run>, width: u16, now: DateTime<Utc>) -> Line<'static> {
+fn history_row(
+    run: Option<&Run>,
+    width: u16,
+    now: DateTime<Utc>,
+    (agent, git): (Option<&AgentStatus>, Option<&GitProgress>),
+) -> Line<'static> {
     let t = theme();
     // Cell budget after the border and the list's selection marker.
     let width = usize::from(width.saturating_sub(4));
     let cleaned = run.is_some_and(|r| r.cleaned_at.is_some());
-    let state = match run {
-        None => "STATE",
-        Some(_) if cleaned => "CLEANED",
-        Some(r) => r.state.label(),
+    // While the agent reports its own state, that says more than the process state.
+    let reported = agent.filter(|_| !cleaned).map(agent_badge);
+    let state = match (run, &reported) {
+        (None, _) => "STATE",
+        (Some(_), _) if cleaned => "CLEANED",
+        (Some(_), Some((_, label, _))) => label,
+        (Some(r), None) => r.state.label(),
     };
     let ticket = run.map_or("TICKET", |r| r.ticket.as_str());
     let (icon, state_style) = if cleaned {
-        ("⊖", t.faint)
+        ("⊖".to_owned(), t.faint)
+    } else if let Some((icon, _, style)) = &reported {
+        (icon.clone(), *style)
     } else {
-        run.map_or((" ", t.faint), run_badge)
+        let (icon, style) = run.map_or((" ", t.faint), run_badge);
+        (icon.to_owned(), style)
     };
     let base = if run.is_none() { t.faint } else { t.text };
     let pick = |style: Style| if run.is_some() { style } else { base };
@@ -277,8 +410,18 @@ fn history_row(run: Option<&Run>, width: u16, now: DateTime<Utc>) -> Line<'stati
         }
     };
     add(
-        format!(" {}", column(state, 8)),
+        format!(" {}", column(state, 9)),
         pick(state_style),
+        &mut rest,
+    );
+    let (changes, changes_style) = match (run, git) {
+        (None, _) => ("GIT".to_owned(), base),
+        (Some(_), Some(git)) => git_summary(git),
+        (Some(_), None) => ("—".to_owned(), t.faint),
+    };
+    add(
+        format!(" {}", column(&changes, 7)),
+        changes_style,
         &mut rest,
     );
     add(
@@ -399,7 +542,17 @@ fn render_telemetry(frame: &mut Frame<'_>, area: Rect, activity: Option<&Activit
                         Span::styled(value.to_string(), t.bold),
                     ])
                 };
-                vec![
+                let mut totals = Vec::new();
+                if a.waiting > 0 {
+                    totals.push(Line::from(vec![
+                        Span::styled("⚑ ", t.warn),
+                        Span::styled(
+                            format!("{} need you", a.waiting),
+                            t.warn.add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                }
+                totals.extend([
                     stat("●", t.info, "Active", a.active),
                     stat("○", t.muted, "Ended", a.ended),
                     Line::from(vec![
@@ -411,7 +564,8 @@ fn render_telemetry(frame: &mut Frame<'_>, area: Rect, activity: Option<&Activit
                         Span::styled(" · ", t.faint),
                         Span::styled(format!("No code: {}", a.no_code), t.muted),
                     ]),
-                ]
+                ]);
+                totals
             },
         );
         frame.render_widget(
@@ -437,6 +591,13 @@ impl App {
                 .is_none_or(|(cached, _)| *cached != minute)
         {
             self.activity = Some((minute, Activity::from_runs(runs, now)));
+        }
+        // Agent states change far more often than the per-minute activity cache.
+        let waiting = self.snapshot.as_ref().map_or(0, |s| {
+            s.agents.values().filter(|agent| agent.needs_you()).count()
+        });
+        if let Some((_, activity)) = &mut self.activity {
+            activity.waiting = waiting;
         }
         let activity = self
             .snapshot
@@ -486,9 +647,23 @@ impl App {
             list,
             " Run history ",
             true,
-            (history_row(None, list.width, now), runs.len(), |i| {
-                history_row(Some(&runs[i]), list.width, now)
-            }),
+            (
+                history_row(None, list.width, now, (None, None)),
+                runs.len(),
+                |i| {
+                    let run = &runs[i];
+                    let snapshot = self.snapshot.as_ref();
+                    history_row(
+                        Some(run),
+                        list.width,
+                        now,
+                        (
+                            snapshot.and_then(|s| s.agents.get(&run.id)),
+                            snapshot.and_then(|s| s.git.get(&run.id)),
+                        ),
+                    )
+                },
+            ),
             (&mut self.job_cursor, ListId::Runs),
             (
                 if self.snapshot.is_none() {
@@ -735,6 +910,7 @@ mod tests {
                     label: "Dev".into(),
                 }],
                 rex_error: None,
+                ..Snapshot::default()
             }),
             windows: vec![
                 Window {
@@ -820,7 +996,7 @@ mod tests {
             "1 active · 0 ended",
             "TICKET",
             "STATE",
-            "AGENT",
+            "GIT",
             "APP-17",
             "Run #42 · Inspector",
             "WORKTREE",
@@ -847,6 +1023,68 @@ mod tests {
         assert!(wide.contains("START UTC"));
         assert!(wide.contains("Enter Focus · x Close tab"));
         assert_eq!(app.detail_offset, 0);
+    }
+
+    #[test]
+    fn sessions_show_agent_state_git_progress_and_cleanable_runs() {
+        use crate::engine::{AgentState, AgentStatus, GitProgress};
+        let start = Utc::now() - chrono::TimeDelta::minutes(5);
+        let mut asking = run(start, "running", None);
+        asking.id = 1;
+        asking.ticket = "APP-1".into();
+        asking.path = "/tmp/trees/APP-1".into();
+        let mut finished = run(start, "exited", Some(0));
+        finished.id = 2;
+        finished.ticket = "APP-2".into();
+        finished.path = "/tmp/trees/APP-2".into();
+        let mut app = app(vec![asking, finished]);
+        let snapshot = app.snapshot.as_mut().unwrap();
+        snapshot.agents.insert(
+            1,
+            AgentStatus {
+                state: AgentState::Blocked,
+                kind: Some("permission".into()),
+                msg: Some("Allow cargo test?".into()),
+            },
+        );
+        snapshot.git.insert(
+            1,
+            GitProgress {
+                ahead: 3,
+                files: 2,
+                insertions: 40,
+                deletions: 4,
+                dirty: 2,
+                ..GitProgress::default()
+            },
+        );
+        snapshot.git.insert(2, GitProgress::default());
+
+        let jobs = screen(160, 46, |frame| app.draw_jobs(frame, frame.area()));
+        for text in [
+            "⚑ 1 need you",
+            "NEEDS YOU",
+            "↑3 ✎2",
+            "clean",
+            "GIT",
+            "Allow cargo test?",
+            "permission",
+            "+40",
+            "2 uncommitted changes",
+        ] {
+            assert!(jobs.contains(text), "missing {text}:\n{jobs}");
+        }
+        assert_eq!(app.disposable_runs(), [(2, "APP-2".to_owned())]);
+
+        // The header badge shows on every page.
+        let mut terminal = Terminal::new(TestBackend::new(140, 20)).unwrap();
+        terminal
+            .draw(|frame| app.draw_dashboard(frame, Some("Claude")))
+            .unwrap();
+        let header: String = (0..140)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(header.contains("⚑ 1 need you"), "{header}");
     }
 
     #[test]

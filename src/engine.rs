@@ -28,6 +28,8 @@ use crate::{
 };
 
 const POLL: Duration = Duration::from_secs(5);
+/// Git progress needs a few commands per worktree; refresh it less often than Rex.
+const GIT_POLL: Duration = Duration::from_secs(15);
 const DISCOVERY_GRACE: i64 = 30;
 
 pub enum Action {
@@ -75,6 +77,8 @@ pub enum Action {
     SaveTheme(crate::theme::ThemeName),
     /// Remove a finished run's worktree (and its branch, if merged).
     Cleanup(u64),
+    /// `Cleanup` for several runs, reported as one notice.
+    CleanupMany(Vec<u64>),
     Retry {
         id: u64,
         agent: String,
@@ -119,11 +123,89 @@ pub struct JiraConnection {
     pub notice: (bool, String),
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Snapshot {
     pub runs: Vec<Run>,
     pub sessions: Vec<Session>,
     pub rex_error: Option<String>,
+    /// What each live run's agent last reported to Rex, by run ID.
+    pub agents: BTreeMap<u64, AgentStatus>,
+    /// Branch progress of each run whose worktree still exists, by run ID.
+    pub git: BTreeMap<u64, GitProgress>,
+}
+
+/// An agent's self-reported state (Rex program status, OSC 7501), most urgent last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AgentState {
+    Working,
+    Idle,
+    Done,
+    Error,
+    Blocked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentStatus {
+    pub state: AgentState,
+    /// For `Blocked`: permission, question or auth.
+    pub kind: Option<String>,
+    pub msg: Option<String>,
+}
+
+impl AgentStatus {
+    /// The most urgent of a block's records, or `None` if it reported nothing usable.
+    pub fn from_records(records: &[crate::rex::StatusRecord]) -> Option<Self> {
+        records
+            .iter()
+            .filter_map(|record| {
+                let state = match record.state.as_str() {
+                    "working" => AgentState::Working,
+                    "idle" => AgentState::Idle,
+                    "done" => AgentState::Done,
+                    "error" => AgentState::Error,
+                    "blocked" => AgentState::Blocked,
+                    _ => return None,
+                };
+                let text = |value: &Option<String>| {
+                    value
+                        .as_deref()
+                        .map(|v| v.chars().filter(|c| !c.is_control()).take(200).collect())
+                        .filter(|v: &String| !v.trim().is_empty())
+                };
+                Some(Self {
+                    state,
+                    kind: (state == AgentState::Blocked)
+                        .then(|| text(&record.kind))
+                        .flatten(),
+                    msg: text(&record.msg),
+                })
+            })
+            .max_by_key(|status| status.state)
+    }
+
+    /// The agent is waiting on the user: asking, finished, failed or idle at its prompt.
+    pub fn needs_you(&self) -> bool {
+        self.state != AgentState::Working
+    }
+}
+
+/// How far a run's branch has moved from the mapping's base ref.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GitProgress {
+    pub ahead: u32,
+    pub behind: u32,
+    pub files: u32,
+    pub insertions: u32,
+    pub deletions: u32,
+    /// Uncommitted or untracked paths in the worktree.
+    pub dirty: u32,
+}
+
+impl GitProgress {
+    /// Nothing would be lost by removing the worktree.
+    pub fn disposable(&self) -> bool {
+        self.ahead == 0 && self.dirty == 0
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -225,6 +307,10 @@ impl Engine {
                     replies,
                     config_path: worker_config_path,
                     approved_token_envs,
+                    agents: BTreeMap::new(),
+                    agents_seeded: false,
+                    git: BTreeMap::new(),
+                    git_due: Instant::now(),
                 };
                 worker.run(actions);
             })?;
@@ -366,6 +452,11 @@ struct Worker {
     replies: Sender<Reply>,
     config_path: PathBuf,
     approved_token_envs: BTreeSet<String>,
+    agents: BTreeMap<u64, AgentStatus>,
+    /// The first status poll seeds `agents` without notifying about old states.
+    agents_seeded: bool,
+    git: BTreeMap<u64, GitProgress>,
+    git_due: Instant,
 }
 
 impl Worker {
@@ -737,8 +828,41 @@ impl Worker {
             }
             Action::Cleanup(id) => {
                 let result = self.cleanup(id);
+                self.git_due = Instant::now();
                 self.refresh();
                 self.notice(result);
+            }
+            Action::CleanupMany(ids) => {
+                let (mut removed, mut failed) = (Vec::new(), Vec::new());
+                for id in ids {
+                    let ticket = self
+                        .db
+                        .runs
+                        .iter()
+                        .find(|r| r.id == id)
+                        .map_or_else(|| format!("#{id}"), |r| r.ticket.clone());
+                    match self.cleanup(id) {
+                        Ok(_) => removed.push(ticket),
+                        Err(e) => failed.push(format!("{ticket}: {e:#}")),
+                    }
+                }
+                self.git_due = Instant::now();
+                self.refresh();
+                let text = format!(
+                    "Removed {} worktree{}{}",
+                    removed.len(),
+                    if removed.len() == 1 { "" } else { "s" },
+                    if removed.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", removed.join(", "))
+                    }
+                );
+                self.notice(if failed.is_empty() {
+                    Ok(text)
+                } else {
+                    Err(anyhow!("{text} / {}", failed.join(" | ")))
+                });
             }
             Action::Retry { id, agent } => {
                 let result = self.retry(id, &agent);
@@ -941,11 +1065,7 @@ impl Worker {
         // Without a recorded run, there is no Rex layout we are allowed to show.
         // In particular, do not make the first Jira load wait for Rex startup.
         if self.db.runs.is_empty() && !self.db.dirty {
-            self.reply(Reply::Snapshot(Snapshot {
-                runs: Vec::new(),
-                sessions: Vec::new(),
-                rex_error: None,
-            }));
+            self.reply(Reply::Snapshot(Snapshot::default()));
             return None;
         }
         let online = self
@@ -1001,12 +1121,94 @@ impl Worker {
         {
             self.reply(Reply::BackgroundError(format!("Saving run history: {e:#}")));
         }
+        if rex_error.is_none() {
+            self.refresh_agents();
+        }
+        if Instant::now() >= self.git_due {
+            self.refresh_git();
+        }
         self.reply(Reply::Snapshot(Snapshot {
             runs: self.db.runs.clone(),
             sessions,
             rex_error: rex_error.clone(),
+            agents: self.agents.clone(),
+            git: self.git.clone(),
         }));
         rex_error
+    }
+
+    /// Read each open run's program status from Rex and notify when an agent starts
+    /// waiting on the user.
+    fn refresh_agents(&mut self) {
+        let mut agents = BTreeMap::new();
+        for run in &self.db.runs {
+            let open =
+                run.state.is_active() || (run.state == RunState::Exited && run.window_id.is_some());
+            let (Some(session), Some(block)) = (&run.session_id, &run.block_id) else {
+                continue;
+            };
+            if !open {
+                continue;
+            }
+            if let Some(status) = self
+                .rex
+                .program_status(session, block)
+                .ok()
+                .and_then(|records| AgentStatus::from_records(&records))
+            {
+                agents.insert(run.id, status);
+            }
+        }
+        if self.agents_seeded && self.config.ui.notify {
+            for run in &self.db.runs {
+                let Some(now) = agents.get(&run.id) else {
+                    continue;
+                };
+                let before = self.agents.get(&run.id).map(|s| s.state);
+                let changed = before != Some(now.state);
+                // Idle only matters when an agent stops working; others always do.
+                let worth = match now.state {
+                    AgentState::Working => false,
+                    AgentState::Idle => before == Some(AgentState::Working),
+                    _ => true,
+                };
+                if changed && worth {
+                    notify(&run.ticket, now);
+                }
+            }
+        }
+        self.agents = agents;
+        self.agents_seeded = true;
+    }
+
+    /// Compare each surviving worktree with its mapping's base ref.
+    fn refresh_git(&mut self) {
+        self.git_due = Instant::now() + GIT_POLL;
+        let secret = self.rex.token_envs().clone();
+        // Resolve each project's base in its main checkout: inside a worktree, `HEAD`
+        // would mean the worktree's own branch.
+        let mut bases: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut by_path: BTreeMap<PathBuf, Option<GitProgress>> = BTreeMap::new();
+        let mut git = BTreeMap::new();
+        for run in self.db.runs.iter().filter(|r| r.cleaned_at.is_none()) {
+            let Some(mapping) = self.config.projects.get(&run.project) else {
+                continue;
+            };
+            let Some(base) = bases
+                .entry(run.project.clone())
+                .or_insert_with(|| resolve_base_commit(&mapping.repo, &mapping.base, &secret).ok())
+                .clone()
+            else {
+                continue;
+            };
+            let progress = *by_path
+                .entry(run.path.clone())
+                .or_insert_with(|| git_progress(&run.path, &base, &secret).ok());
+            if let Some(progress) = progress {
+                git.insert(run.id, progress);
+            }
+        }
+        self.git = git;
     }
 }
 
@@ -1587,6 +1789,82 @@ fn remove_worktree(
     )
 }
 
+/// Commits ahead/behind `base`, the size of the branch's diff and uncommitted paths.
+fn git_progress(path: &Path, base: &str, secret: &BTreeSet<String>) -> Result<GitProgress> {
+    ensure!(path.is_dir(), "worktree is gone");
+    let text = |args: &[&str]| -> Result<String> {
+        Ok(String::from_utf8(git(path, secret, |c| {
+            c.args(args);
+        })?)?)
+    };
+    let range = format!("{base}...HEAD");
+    let counts = text(&["rev-list", "--left-right", "--count", &range, "--"])?;
+    let mut counts = counts.split_whitespace().map(str::parse::<u32>);
+    let (behind, ahead) = match (counts.next(), counts.next()) {
+        (Some(Ok(behind)), Some(Ok(ahead))) => (behind, ahead),
+        _ => bail!("unexpected rev-list output"),
+    };
+    let mut progress = GitProgress {
+        ahead,
+        behind,
+        ..GitProgress::default()
+    };
+    // "3 files changed, 10 insertions(+), 2 deletions(-)"; any part may be missing.
+    for part in text(&["diff", "--shortstat", &range, "--"])?.split(',') {
+        let mut words = part.split_whitespace();
+        let (Some(n), Some(what)) = (words.next(), words.next()) else {
+            continue;
+        };
+        let n = n.parse().unwrap_or(0);
+        if what.starts_with("file") {
+            progress.files = n;
+        } else if what.starts_with("insertion") {
+            progress.insertions = n;
+        } else if what.starts_with("deletion") {
+            progress.deletions = n;
+        }
+    }
+    progress.dirty = text(&["status", "--porcelain", "--untracked-files=normal"])?
+        .lines()
+        .count() as u32;
+    Ok(progress)
+}
+
+/// A macOS notification. Program text is passed as arguments, never as AppleScript.
+fn notify(ticket: &str, status: &AgentStatus) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let what = match status.state {
+        AgentState::Blocked => match status.kind.as_deref() {
+            Some("permission") => "needs your approval",
+            Some("auth") => "needs you to sign in",
+            _ => "has a question",
+        },
+        AgentState::Done => "finished",
+        AgentState::Error => "failed",
+        AgentState::Idle => "is waiting for you",
+        AgentState::Working => return,
+    };
+    let title = format!("{ticket} {what}");
+    let body = status.msg.clone().unwrap_or_default();
+    let _ = Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display notification (item 2 of argv) with title \"Workgents\" subtitle (item 1 of argv)",
+            "-e",
+            "end run",
+        ])
+        .arg(title)
+        .arg(body)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
 fn resolve_base_commit(repo: &Path, base: &str, secret: &BTreeSet<String>) -> Result<String> {
     let peeled = format!("{base}^{{commit}}");
     let commit = git(repo, secret, |c| {
@@ -1785,6 +2063,88 @@ mod tests {
         retry.branch = "workgents/APP-5".into();
         fs::remove_file(retry.path.join(".git"))?;
         assert!(retry.prepare(&mapping, &secret).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn agent_status_takes_the_most_urgent_record_and_sanitizes_text() {
+        let record =
+            |state: &str, kind: Option<&str>, msg: Option<&str>| crate::rex::StatusRecord {
+                state: state.into(),
+                kind: kind.map(Into::into),
+                msg: msg.map(Into::into),
+            };
+        let status = AgentStatus::from_records(&[
+            record("working", None, Some("Reading files")),
+            record(
+                "blocked",
+                Some("permission"),
+                Some("Run cargo test?\u{1b}[31m"),
+            ),
+            record("idle", None, None),
+            record("sleeping", None, None),
+        ])
+        .unwrap();
+        assert_eq!(status.state, AgentState::Blocked);
+        assert_eq!(status.kind.as_deref(), Some("permission"));
+        assert_eq!(status.msg.as_deref(), Some("Run cargo test?[31m"));
+        assert!(status.needs_you());
+        let working =
+            AgentStatus::from_records(&[record("working", Some("question"), None)]).unwrap();
+        assert!(!working.needs_you());
+        assert_eq!(working.kind, None, "kind only means something when blocked");
+        assert!(AgentStatus::from_records(&[record("sleeping", None, None)]).is_none());
+        assert!(AgentStatus::from_records(&[]).is_none());
+    }
+
+    #[test]
+    fn git_progress_counts_commits_changes_and_local_edits() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let secret = BTreeSet::new();
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo)?;
+        let run_git = |dir: &Path, args: &[&str]| {
+            git(dir, &secret, |c| {
+                c.args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                    .args(args);
+            })
+        };
+        run_git(&repo, &["init", "-q", "-b", "main"])?;
+        fs::write(repo.join("a.txt"), "one\n")?;
+        run_git(&repo, &["add", "a.txt"])?;
+        run_git(&repo, &["commit", "-q", "-m", "base"])?;
+        let mapping = ProjectConfig {
+            repo: repo.clone(),
+            worktrees: tmp.path().join("trees"),
+            base: "HEAD".into(),
+        };
+        let tree = Worktree::plan(&mapping, "APP-1", None)?;
+        tree.prepare(&mapping, &secret)?;
+        let base = resolve_base_commit(&repo, "HEAD", &secret)?;
+
+        let fresh = git_progress(&tree.path, &base, &secret)?;
+        assert_eq!(fresh, GitProgress::default());
+        assert!(fresh.disposable());
+
+        fs::write(tree.path.join("a.txt"), "one\ntwo\nthree\n")?;
+        fs::write(tree.path.join("b.txt"), "new\n")?;
+        run_git(&tree.path, &["add", "a.txt", "b.txt"])?;
+        run_git(&tree.path, &["commit", "-q", "-m", "work"])?;
+        fs::write(tree.path.join("scratch.txt"), "wip")?;
+        // The main checkout moves on too.
+        run_git(&repo, &["commit", "-q", "--allow-empty", "-m", "elsewhere"])?;
+
+        let progress = git_progress(&tree.path, &base, &secret)?;
+        assert_eq!((progress.ahead, progress.behind), (1, 0));
+        assert_eq!(
+            (progress.files, progress.insertions, progress.deletions),
+            (2, 3, 0)
+        );
+        assert_eq!(progress.dirty, 1);
+        assert!(!progress.disposable());
+        let moved = resolve_base_commit(&repo, "HEAD", &secret)?;
+        assert_eq!(git_progress(&tree.path, &moved, &secret)?.behind, 1);
+        assert!(git_progress(&tmp.path().join("gone"), &base, &secret).is_err());
         Ok(())
     }
 
