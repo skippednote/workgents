@@ -1,0 +1,46 @@
+# Optional project shortlist. In the TUI, b browses and o adds/removes a project.
+# onboarded_projects = ["DEMO"]
+
+# Demo has sample issues; onboard DEMO and map a local repo before launching.
+[jira]
+mode = "demo"
+
+# Jira Cloud REST: replace the [jira] table above (only one [jira] table).
+# [jira]
+# mode = "rest"
+# base_url = "https://example.atlassian.net"
+# email = "you@example.com"
+# token_env = "JIRA_API_TOKEN"
+
+# Atlassian Rovo MCP v2 browser sign-in (also available with s in the TUI):
+# [jira]
+# mode = "mcp_oauth"
+# cloud_id = "YOUR_CLOUD_ID" # optional for an account with one site
+
+# Atlassian Rovo MCP v2 with a token: replace the active [jira] table above.
+# [jira]
+# mode = "mcp"
+# url = "https://mcp.atlassian.com/v2/mcp?tools=all"
+# cloud_id = "https://example.atlassian.net"
+# token_env = "ATLASSIAN_MCP_TOKEN"
+# email = "you@example.com"  # Basic API-token auth; omit for a v2 bearer credential.
+
+[rex]
+# client = "my-mac"  # Rex client label or ID. Optional; useful with several apps connected.
+
+[ui]
+# theme = "workgents"  # or solarized-dark, solarized-light, gruvbox-dark, gruvbox-light, nord,
+#                      # dracula, catppuccin-mocha, tokyo-night, rose-pine, mono
+# transparent = false  # true keeps your terminal's background instead of the theme's
+# mouse = true         # false leaves mouse selection to the terminal
+# [ui.colors]          # optional #rrggbb overrides, e.g.
+# accent = "#ebcb8b"
+
+# [projects.DEMO] # Replace DEMO with your Jira project key for live backends.
+# repo = "~/code/arcade"
+# worktrees = "~/code/worktrees/arcade"
+# base = "HEAD" # Or a local ref such as origin/main (Workgents does not fetch).
+
+# [agents]
+# Custom commands are argv arrays, not shell strings. Shell metacharacters are literal.
+# "Pi (custom)" = ["pi", "Work on Jira ticket {ticket}. The project is {project}."]
