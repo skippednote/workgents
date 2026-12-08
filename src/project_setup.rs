@@ -11,7 +11,7 @@ use ratatui::{
     Frame,
     layout::Rect,
     text::{Line, Span},
-    widgets::{Paragraph, Wrap},
+    widgets::{Block, Paragraph, Wrap},
 };
 
 use crate::{
@@ -27,7 +27,9 @@ const LABELS: [(&str, &str); 3] = [
 ];
 const MAX_FIELD_BYTES: usize = 4096;
 const MAX_SCAN_ENTRIES: usize = 1024;
-const MAX_SUGGESTIONS: usize = 8;
+const MAX_SUGGESTIONS: usize = 50;
+/// Each tag needs its own `git rev-parse`; keep that bounded however long the list is.
+const MAX_TAG_CHECKS: usize = 8;
 
 pub enum ProjectSetupEvent {
     None,
@@ -379,49 +381,41 @@ impl ProjectSetup {
         }
         let suggestions = &self.completion.suggestions;
         let footer_start = body.y + field_rows as u16;
-        // On compact terminals, keep a suggestion visible and truncate the footer first.
         let remaining = body.height - field_rows as u16;
-        let reserved = (if message.is_some() { 4 } else { 3 }).min(remaining.saturating_sub(1));
-        let suggestion_rows = if saving {
+        let footer = self.footer(message, saving, body.width);
+        // Telescope-style results: a bordered panel with a counter, highlighted matches
+        // and a clear selection bar. Small dialogs fall back to an inline list.
+        let footer_rows = (footer.len() as u16).min(remaining.saturating_sub(1));
+        let panel =
+            !saving && !suggestions.is_empty() && body.width >= 30 && remaining >= footer_rows + 3;
+        let results_rows = if saving || suggestions.is_empty() {
             0
+        } else if panel {
+            (remaining - footer_rows).min(suggestions.len() as u16 + 2)
         } else {
+            // On compact terminals, keep a suggestion visible and truncate the footer first.
             remaining
-                .saturating_sub(reserved)
+                .saturating_sub(footer_rows.min(3))
                 .min(suggestions.len() as u16)
+                .max(u16::from(remaining > 0))
         };
-        let end = self.completion.selected;
-        let start = (end + 1)
-            .saturating_sub(suggestion_rows.into())
-            .min(suggestions.len().saturating_sub(suggestion_rows.into()));
-        for (row, suggestion) in suggestions
-            .iter()
-            .skip(start)
-            .take(suggestion_rows.into())
-            .enumerate()
-        {
-            let selected = start + row == end;
-            let marker = if selected { "> " } else { "  " };
-            let style = if selected {
-                t.field_selected()
-            } else {
-                t.muted
-            };
-            let label = if self.selected == 2 {
-                format!("{marker}{suggestion}")
-            } else {
-                let name = suggestion
-                    .trim_end_matches(std::path::is_separator)
-                    .rsplit(std::path::is_separator)
-                    .next()
-                    .unwrap_or(suggestion);
-                format!("{marker}{name}/")
-            };
-            frame.render_widget(
-                Paragraph::new(label).style(style),
-                Rect::new(body.x, footer_start + row as u16, body.width, 1),
-            );
+        let results_area = Rect::new(body.x, footer_start, body.width, results_rows);
+        if results_rows > 0 {
+            self.draw_results(frame, results_area, panel);
         }
+        frame.render_widget(
+            Paragraph::new(footer).wrap(Wrap { trim: true }),
+            Rect::new(
+                body.x,
+                footer_start + results_rows,
+                body.width,
+                remaining - results_rows,
+            ),
+        );
+    }
 
+    fn footer(&self, message: Option<&str>, saving: bool, width: u16) -> Vec<Line<'static>> {
+        let t = theme();
         let mut footer = Vec::new();
         if let Some(message) = message {
             footer.push(Line::styled(
@@ -433,41 +427,149 @@ impl ProjectSetup {
                 },
             ));
         }
-        if !saving {
-            let escape = if suggestions.is_empty() {
-                "Esc cancel"
-            } else {
-                "Esc hide"
-            };
-            footer.push(Line::styled(
-                format!("Enter save · {escape} · Tab field"),
-                t.muted,
-            ));
-            if self.config_dir.is_some() && (self.selected < 2 || !self.values[0].trim().is_empty())
-            {
-                footer.push(Line::styled(
-                    if suggestions.is_empty() {
-                        "→ suggest · Ctrl+U clear"
-                    } else {
-                        "↑↓ select · → accept · Ctrl+U clear"
-                    },
-                    t.muted,
-                ));
-            } else {
-                footer.push(Line::styled("Ctrl+U clear", t.muted));
-            }
-            footer.push(Line::styled("* Required. Base defaults to HEAD.", t.muted));
+        if saving {
+            return footer;
         }
-        frame.render_widget(
-            Paragraph::new(footer).wrap(Wrap { trim: true }),
-            Rect::new(
-                body.x,
-                footer_start + suggestion_rows,
-                body.width,
-                remaining - suggestion_rows,
-            ),
-        );
+        let open = !self.completion.suggestions.is_empty();
+        let can_suggest =
+            self.config_dir.is_some() && (self.selected < 2 || !self.values[0].trim().is_empty());
+        let mut keys = vec![
+            ("Enter", "save"),
+            ("Esc", if open { "hide" } else { "cancel" }),
+        ];
+        if open {
+            keys.extend([("↑↓", "select"), ("→", "accept")]);
+        } else if can_suggest {
+            keys.push(("→", "suggest"));
+        }
+        keys.extend([("Tab", "field"), ("Ctrl+U", "clear")]);
+        let mut line = Line::default();
+        for (key, label) in keys {
+            let piece = format!("{key} {label}");
+            let sep = if line.spans.is_empty() { "" } else { "  " };
+            if line.width() + sep.len() + Span::raw(&piece).width() > usize::from(width) {
+                footer.push(std::mem::take(&mut line));
+            } else if !sep.is_empty() {
+                line.push_span(sep);
+            }
+            line.push_span(Span::styled(key, t.key));
+            line.push_span(Span::styled(format!(" {label}"), t.muted));
+        }
+        footer.push(line);
+        footer.push(Line::styled("* Required · Base defaults to HEAD", t.faint));
+        footer
     }
+
+    fn draw_results(&self, frame: &mut Frame<'_>, area: Rect, panel: bool) {
+        let t = theme();
+        let suggestions = &self.completion.suggestions;
+        let refs = self.selected == 2;
+        let value = &self.values[self.selected];
+        let inner = if panel {
+            let listing = if refs {
+                " Git refs ".to_owned()
+            } else {
+                let dir = value
+                    .rfind(std::path::is_separator)
+                    .map_or("./", |i| &value[..=i]);
+                format!(" {} ", clean(dir))
+            };
+            let total = if suggestions.len() >= MAX_SUGGESTIONS {
+                format!("{}+", suggestions.len())
+            } else {
+                suggestions.len().to_string()
+            };
+            let counter = format!(" {}/{total} ", self.completion.selected + 1);
+            let room = usize::from(area.width.saturating_sub(counter.len() as u16 + 6));
+            let block = Block::bordered()
+                .border_type(ratatui::widgets::BorderType::Rounded)
+                .border_style(t.border)
+                .title(Span::styled(fit(&listing, room), t.title_focus))
+                .title_top(Line::styled(counter, t.muted).right_aligned());
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            inner
+        } else {
+            area
+        };
+        let rows = usize::from(inner.height);
+        let end = self.completion.selected;
+        let start = (end + 1)
+            .saturating_sub(rows)
+            .min(suggestions.len().saturating_sub(rows));
+        // The typed text is the last path component for directories, the whole value for refs.
+        let query = if refs {
+            value.trim()
+        } else {
+            value
+                .rsplit(std::path::is_separator)
+                .next()
+                .unwrap_or_default()
+        };
+        for (row, suggestion) in suggestions.iter().skip(start).take(rows).enumerate() {
+            let selected = start + row == end;
+            let name = if refs {
+                suggestion.as_str()
+            } else {
+                suggestion
+                    .trim_end_matches(std::path::is_separator)
+                    .rsplit(std::path::is_separator)
+                    .next()
+                    .unwrap_or(suggestion)
+            };
+            let base = if selected { t.field_selected() } else { t.text };
+            let mut spans = vec![Span::styled(
+                if selected { "> " } else { "  " },
+                base.patch(t.accent),
+            )];
+            let hit = (!query.is_empty())
+                .then(|| name.find(query))
+                .flatten()
+                .map(|at| at..at + query.len());
+            match hit {
+                Some(range) => {
+                    spans.push(Span::styled(name[..range.start].to_owned(), base));
+                    spans.push(Span::styled(
+                        name[range.clone()].to_owned(),
+                        base.patch(t.accent),
+                    ));
+                    spans.push(Span::styled(name[range.end..].to_owned(), base));
+                }
+                None => spans.push(Span::styled(name.to_owned(), base)),
+            }
+            if !refs {
+                spans.push(Span::styled("/", base.patch(t.faint)));
+            }
+            let row_area = Rect::new(inner.x, inner.y + row as u16, inner.width, 1);
+            frame.render_widget(Paragraph::new(Line::from(spans)).style(base), row_area);
+            // A checkout is what the first field wants; mark directories that are one.
+            let is_repo = !refs
+                && self
+                    .config_dir
+                    .as_deref()
+                    .and_then(|dir| resolve_checkout(dir, suggestion))
+                    .is_some_and(|path| path.join(".git").exists());
+            if is_repo && inner.width >= 24 {
+                let badge = Line::from(Span::styled("git ", base.patch(t.ok))).right_aligned();
+                frame.render_widget(Paragraph::new(badge), row_area);
+            }
+        }
+    }
+}
+
+fn fit(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_owned();
+    }
+    let tail: String = text
+        .chars()
+        .rev()
+        .take(width.saturating_sub(2))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!(" …{}", tail.trim_start())
 }
 
 fn completion_query<'a>(config_dir: &Path, input: &'a str) -> Option<(PathBuf, &'a str, &'a str)> {
@@ -602,7 +704,7 @@ fn scan_refs(repo: &Path, input: &str, protected_env: &BTreeSet<String>) -> Vec<
         // Peel tags individually so missing or non-commit objects cannot hide branches.
         // Bound those extra Git calls even when none of the checked tags qualify.
         if tag {
-            if tag_checks == MAX_SUGGESTIONS {
+            if tag_checks == MAX_TAG_CHECKS {
                 continue;
             }
             tag_checks += 1;
