@@ -218,9 +218,12 @@ mod platform {
         let parts = split(value);
         let mut commands = Zeroizing::new(String::new());
         for (index, chunk) in parts.iter().enumerate() {
+            // No `-T`: an item `security` creates already trusts `security`, and passing
+            // `-T` again on an update is an ACL change, which macOS only allows after the
+            // user types their login password (one prompt per item, every save).
             // Base64 and the `wg2:<n>:` header contain no spaces or quotes.
             commands.push_str(&format!(
-                "add-generic-password -U -s {SERVICE} -a {} -T {SECURITY} -w {}\n",
+                "add-generic-password -U -s {SERVICE} -a {} -w {}\n",
                 part(account, index),
                 chunk.as_str()
             ));
