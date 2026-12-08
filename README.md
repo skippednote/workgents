@@ -36,19 +36,24 @@ Install Git, a recent stable Rust toolchain, [Rex](https://www.superlogical.com/
 cargo run --locked
 ```
 
-To install it as a global binary with Nix (flakes enabled):
+### Install
+
+Prebuilt binaries for macOS (Apple Silicon and Intel) and Linux (x86_64 and arm64) are on [GitHub Releases](https://github.com/skippednote/workgents/releases). With Nix (flakes enabled), install and upgrade the latest release without compiling:
 
 ```sh
-nix profile install github:skippednote/workgents
-nix profile upgrade workgents   # later, to pick up new commits
+nix profile add github:skippednote/workgents
+nix profile upgrade workgents          # after a new release
 ```
 
-Or run it once without installing: `nix run github:skippednote/workgents`.
-
-To configure and run the app:
+`nix run github:skippednote/workgents` runs it once without installing, and `.#workgents-src` builds the current checkout from source instead. Without Nix, use the installer attached to each release:
 
 ```sh
-cargo install --path . --locked
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/skippednote/workgents/releases/latest/download/workgents-installer.sh | sh
+```
+
+Or build it yourself with `cargo install --path . --locked`. Then:
+
+```sh
 workgents --init       # create a starter config; does not overwrite
 workgents --paths      # see the config and run-history locations
 workgents
@@ -195,6 +200,16 @@ cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
+
+### Releasing
+
+Releases use [cargo-release](https://github.com/crate-ci/cargo-release) and [dist](https://github.com/axodotdev/cargo-dist):
+
+```sh
+cargo release patch --execute   # or minor / major
+```
+
+That bumps the version, commits, tags `vX.Y.Z` and pushes. The tag runs `.github/workflows/release.yml`, which builds the four binaries and publishes the GitHub Release with an installer and checksums. It then calls `nix-release.yml`, which records the release's URLs and hashes in `nix/release.json` on `main`, so the flake's default package becomes the new binary.
 
 ## License
 

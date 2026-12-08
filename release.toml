@@ -1,0 +1,7 @@
+# `cargo release patch --execute` (or minor/major): bump the version, commit,
+# tag vX.Y.Z and push. The tag triggers .github/workflows/release.yml, which
+# builds the binaries and publishes the GitHub Release. Nothing goes to crates.io.
+publish = false
+allow-branch = ["main"]
+tag-name = "v{{version}}"
+pre-release-commit-message = "Release {{version}}"

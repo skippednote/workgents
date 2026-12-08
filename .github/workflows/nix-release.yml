@@ -1,0 +1,55 @@
+# Called by release.yml (dist) after a GitHub Release is published. Records the
+# release's binary URLs and hashes in nix/release.json on main, so
+# `nix profile upgrade workgents` downloads the new binary instead of compiling it.
+name: Nix release manifest
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  manifest:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ fromJson(inputs.plan).announcement_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Write nix/release.json
+        run: |
+          set -euo pipefail
+          mkdir -p dl
+          gh release download "$TAG" --dir dl --pattern 'workgents-*.tar.xz'
+          version="${TAG#v}"
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          entry() {
+            local system="$1" target="$2"
+            local file="workgents-${target}.tar.xz"
+            local hash="sha256-$(openssl dgst -sha256 -binary "dl/${file}" | base64)"
+            printf '"%s": {"url": "%s/%s", "hash": "%s"}' "$system" "$base" "$file" "$hash"
+          }
+          {
+            printf '{\n  "version": "%s",\n  "assets": {\n    ' "$version"
+            entry aarch64-darwin aarch64-apple-darwin; printf ',\n    '
+            entry x86_64-darwin x86_64-apple-darwin; printf ',\n    '
+            entry aarch64-linux aarch64-unknown-linux-gnu; printf ',\n    '
+            entry x86_64-linux x86_64-unknown-linux-gnu
+            printf '\n  }\n}\n'
+          } > nix/release.json
+          cat nix/release.json
+      - name: Commit to main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add nix/release.json
+          git diff --cached --quiet && exit 0
+          git commit -m "Point the Nix package at ${TAG}"
+          git push origin HEAD:main
