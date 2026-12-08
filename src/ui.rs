@@ -1815,31 +1815,62 @@ fn wrap_lines(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
     }
     let mut wrapped = Vec::new();
     for line in lines {
-        let mut row = Vec::new();
-        let mut used = 0;
         let base = line.style;
-        for mut span in line.spans {
-            span.style = base.patch(span.style);
-            let mut text = String::new();
+        // Flatten to styled cells, dropping any grapheme wider than the whole row.
+        let mut cells: Vec<(String, Style, usize)> = Vec::new();
+        for span in &line.spans {
+            let style = base.patch(span.style);
             for grapheme in span.styled_graphemes(Style::default()) {
                 let size = Span::raw(grapheme.symbol).width();
-                if used + size > width && used > 0 {
-                    if !text.is_empty() {
-                        row.push(Span::styled(std::mem::take(&mut text), span.style));
-                    }
-                    wrapped.push(Line::from(std::mem::take(&mut row)));
-                    used = 0;
-                }
                 if size <= width {
-                    text.push_str(grapheme.symbol);
-                    used += size;
+                    cells.push((grapheme.symbol.to_owned(), style, size));
                 }
-            }
-            if !text.is_empty() {
-                row.push(Span::styled(text, span.style));
             }
         }
-        wrapped.push(Line::from(row));
+        // Break after the last space that fits, unless the word that would move down is
+        // longer than a row anyway (a path): then fill the row and break inside it.
+        let word_width = |from: usize| -> usize {
+            cells[from..]
+                .iter()
+                .take_while(|cell| cell.0 != " ")
+                .map(|cell| cell.2)
+                .sum()
+        };
+        let mut rows = Vec::new();
+        let (mut start, mut used, mut space) = (0, 0, None);
+        let mut i = 0;
+        while i < cells.len() {
+            let size = cells[i].2;
+            if used + size > width && used > 0 {
+                let cut = space
+                    .filter(|&b| b > start && word_width(b) <= width)
+                    .unwrap_or(i);
+                rows.push(start..cut);
+                start = cut;
+                used = cells[start..i].iter().map(|cell| cell.2).sum();
+                space = cells[start..i]
+                    .iter()
+                    .rposition(|cell| cell.0 == " ")
+                    .map(|j| start + j + 1);
+                continue;
+            }
+            used += size;
+            if cells[i].0 == " " {
+                space = Some(i + 1);
+            }
+            i += 1;
+        }
+        rows.push(start..cells.len());
+        for range in rows {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            for (text, style, _) in &cells[range] {
+                match spans.last_mut() {
+                    Some(last) if last.style == *style => last.content.to_mut().push_str(text),
+                    _ => spans.push(Span::styled(text.clone(), *style)),
+                }
+            }
+            wrapped.push(Line::from(spans));
+        }
     }
     wrapped
 }
@@ -2430,6 +2461,29 @@ mod tests {
         }
         set_depth(Depth::TrueColor);
         Ok(())
+    }
+
+    #[test]
+    fn wraps_at_word_boundaries_and_hard_breaks_long_words() {
+        let text = |lines: Vec<Line<'static>>| -> Vec<String> {
+            lines.iter().map(ToString::to_string).collect()
+        };
+        assert_eq!(
+            text(wrap_lines(
+                vec![Line::from("close its tab and remove it")],
+                12
+            )),
+            ["close its ", "tab and ", "remove it"]
+        );
+        // A word longer than a row stays where it starts and breaks inside.
+        assert_eq!(
+            text(wrap_lines(
+                vec![Line::from("at /home/dev/worktrees ok")],
+                10
+            )),
+            ["at /home/d", "ev/worktre", "es ok"]
+        );
+        assert_eq!(text(wrap_lines(vec![Line::default()], 5)), [""]);
     }
 
     #[test]
