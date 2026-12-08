@@ -211,7 +211,7 @@ cargo clippy --locked --all-targets -- -D warnings
 
 ### Releasing
 
-Releases use [cargo-release](https://github.com/crate-ci/cargo-release) and [dist](https://github.com/axodotdev/cargo-dist):
+Releases use [cargo-release](https://github.com/crate-ci/cargo-release) and [dist](https://github.com/axodotdev/cargo-dist). Note user-facing changes under **Unreleased** in [CHANGELOG.md](CHANGELOG.md) as they land; releasing moves them under the new version, and that section becomes the GitHub release notes.
 
 ```sh
 cargo release patch --execute   # or minor / major
