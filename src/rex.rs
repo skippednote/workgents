@@ -256,6 +256,13 @@ impl Rex {
         if let Some(client) = &self.client {
             return self.select_session(client, session, window);
         }
+        // Switching the app you are looking at needs a client. `rex focus` alone only
+        // changes the session's active tab on the server, which is invisible while the app
+        // shows another session (such as the one Workgents runs in), so prefer the one
+        // connected app and fall back to `rex focus` when there is none or several.
+        if let Ok(client) = self.default_client() {
+            return self.select_session(&client, session, window);
+        }
         require_id(session, "session")?;
         require_id(window, "window")?;
         run(
