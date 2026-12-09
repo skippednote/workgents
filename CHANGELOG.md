@@ -6,6 +6,8 @@ Add entries under **Unreleased** as changes land. `cargo release` turns that sec
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-09
+
 ### Added
 
 - **GitHub Issues.** The Projects panel has Jira and GitHub tabs; press `[` / `]` or click a tab to switch, and Workgents reopens on the last one. Issues nest under their parent issues, with GitHub issue types, open/closed status, Mine and text filters. The token comes from `[github] token_env`, `GH_TOKEN`, `GITHUB_TOKEN` or `gh auth token`. A launch uses branch `workgents/repo-42` and Rex tab `repo#42`.
@@ -45,6 +47,7 @@ First release.
 - Dialog and inspector text wraps at word boundaries instead of splitting words.
 - Path and Git ref suggestions show in a results panel with highlighted matches, a counter and a `git` badge on checkouts.
 
-[Unreleased]: https://github.com/skippednote/workgents/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/skippednote/workgents/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/skippednote/workgents/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/skippednote/workgents/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/skippednote/workgents/releases/tag/v0.1.0
