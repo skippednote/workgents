@@ -8,7 +8,7 @@ Add entries under **Unreleased** as changes land. `cargo release` turns that sec
 
 ### Added
 
-- **GitHub Issues.** The Projects panel has Jira and GitHub tabs; press `g` or click a tab to switch, and Workgents reopens on the last one. Issues nest under their parent issues, with GitHub issue types, open/closed status, Mine and text filters. The token comes from `[github] token_env`, `GH_TOKEN`, `GITHUB_TOKEN` or `gh auth token`. A launch uses branch `workgents/repo-42` and Rex tab `repo#42`.
+- **GitHub Issues.** The Projects panel has Jira and GitHub tabs; press `[` / `]` or click a tab to switch, and Workgents reopens on the last one. Issues nest under their parent issues, with GitHub issue types, open/closed status, Mine and text filters. The token comes from `[github] token_env`, `GH_TOKEN`, `GITHUB_TOKEN` or `gh auth token`. A launch uses branch `workgents/repo-42` and Rex tab `repo#42`.
 - `{issue}` in agent presets reads "Jira ticket APP-42" or "GitHub issue owner/repo#42" with the `gh issue view` command. The built-in presets use it.
 
 ## [0.1.1] - 2026-12-08

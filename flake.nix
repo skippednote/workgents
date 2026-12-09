@@ -1,5 +1,5 @@
 {
-  description = "Terminal dashboard that turns Jira issues into coding-agent sessions in Git worktrees and Rex tabs";
+  description = "Terminal dashboard that turns Jira and GitHub issues into coding-agent sessions in Git worktrees and Rex tabs";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 

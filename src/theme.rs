@@ -135,7 +135,7 @@ pub struct UiConfig {
     pub mouse: bool,
     /// A macOS notification when an agent starts waiting on you.
     pub notify: bool,
-    /// The Projects tab to open on: `jira` or `github` (`g` switches).
+    /// The Projects tab to open on: `jira` or `github` (`[` and `]` switch).
     pub source: crate::config::Source,
     pub colors: ColorOverrides,
 }

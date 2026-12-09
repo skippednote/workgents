@@ -15,7 +15,7 @@ const PROJECTS: &[(&str, &str)] = &[
     ("Tab / ← →", "Switch panes"),
     ("/", "Search focused list"),
     ("Esc", "Clear search / notice"),
-    ("g", "Switch Jira / GitHub"),
+    ("[ / ]", "Jira / GitHub tab"),
     ("b", "Browse / Onboarded"),
     ("o", "Add or remove project"),
     ("m", "Map project repository"),
@@ -287,7 +287,7 @@ impl App {
         // `s` is Jira setup; on the GitHub tab, offer the way back to Jira instead.
         let (source_key, source_hint) = match self.source {
             Source::Jira => ("s", " Setup  "),
-            Source::GitHub => ("g", " Jira  "),
+            Source::GitHub => ("[", " Jira  "),
         };
         let keys = vec![
             Span::styled(source_key, t.key),
@@ -448,11 +448,11 @@ impl App {
         } else {
             match self.page {
                 Page::Projects if self.projects.is_empty() && self.source == Source::GitHub => {
-                    &[("g", "Jira"), ("r", "Retry"), ("?", "Keys"), ("q", "Quit")]
+                    &[("[", "Jira"), ("r", "Retry"), ("?", "Keys"), ("q", "Quit")]
                 }
                 Page::Projects if self.projects.is_empty() => &[
                     ("s", "Jira setup"),
-                    ("g", "GitHub"),
+                    ("]", "GitHub"),
                     ("r", "Refresh"),
                     ("?", "Keys"),
                     ("q", "Quit"),
@@ -466,7 +466,10 @@ impl App {
                     ("?", "Keys"),
                 ],
                 Page::Projects => &[
-                    ("g", self.source.other().label()),
+                    match self.source {
+                        Source::Jira => ("]", "GitHub"),
+                        Source::GitHub => ("[", "Jira"),
+                    },
                     (
                         "b",
                         if self.browse_projects {

@@ -258,6 +258,14 @@ impl Source {
             Self::GitHub => Self::Jira,
         }
     }
+
+    /// The key that opens this tab: `[` for the left one, `]` for the right one.
+    pub fn key(self) -> char {
+        match self {
+            Self::Jira => '[',
+            Self::GitHub => ']',
+        }
+    }
 }
 
 /// Set `[ui] source`, dropping the `[github] enabled` switch earlier builds wrote.

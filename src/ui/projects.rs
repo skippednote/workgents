@@ -32,7 +32,7 @@ impl App {
 
     fn draw_project_sidebar(&mut self, frame: &mut Frame<'_>, area: Rect, single_pane: bool) {
         let t = theme();
-        // Source tabs; clicking the other one presses g.
+        // Source tabs; clicking the other one presses its key.
         let tab = |source: Source| {
             let text = format!(" {} ", source.label());
             if source == self.source {
@@ -52,7 +52,10 @@ impl App {
         } else {
             Rect::new(area.x + 1, area.y, jira_width, 1)
         };
-        mouse::register_key(other.intersection(area), KeyCode::Char('g'));
+        mouse::register_key(
+            other.intersection(area),
+            KeyCode::Char(self.source.other().key()),
+        );
         let mut block = panel_titled(title, !self.issue_pane);
         if single_pane {
             let hint = if area.width >= 30 {

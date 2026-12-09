@@ -50,11 +50,7 @@ impl App {
         }
         rows.push(None);
         rows.push(Some((
-            Line::styled(
-                "Jira or GitHub issue → git worktree → agent in Rex",
-                t.muted,
-            )
-            .centered(),
+            Line::styled("Issue → git worktree → agent in Rex", t.muted).centered(),
             area.x,
             area.width,
         )));

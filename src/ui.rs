@@ -209,7 +209,7 @@ struct App {
     notice: Option<(bool, String)>,
     pending_actions: usize,
     jira_config: JiraConfig,
-    /// The Projects tab (`g`): Jira projects or GitHub repositories.
+    /// The Projects tab (`[` and `]`): Jira projects or GitHub repositories.
     source: Source,
     /// The other tab's last project list, shown at once when switching back.
     other_projects: Vec<Project>,
@@ -693,7 +693,8 @@ impl App {
         }
     }
 
-    /// Switch the Projects tab: the other source's last list at once, then a fresh one.
+    /// Switch the Projects tab (`[` Jira, `]` GitHub): the other source's last list at
+    /// once, then a fresh one.
     fn toggle_source(&mut self, engine: &Engine) {
         self.source = self.source.other();
         let cached = std::mem::take(&mut self.other_projects);
@@ -1311,7 +1312,8 @@ impl App {
             KeyCode::Right => self.issue_pane = true,
             KeyCode::Char('/') => self.start_search(),
             KeyCode::Char('b') => self.toggle_project_scope(),
-            KeyCode::Char('g') => self.toggle_source(engine),
+            KeyCode::Char('[') if self.source != Source::Jira => self.toggle_source(engine),
+            KeyCode::Char(']') if self.source != Source::GitHub => self.toggle_source(engine),
             KeyCode::Char('o') if !self.issue_pane => {
                 if self.onboarding_pending {
                     return self.warn("Wait for the project list change to save.");
@@ -2565,16 +2567,16 @@ mod tests {
         let (top, bottom) = header(&mut app)?;
         assert!(top.contains("s Setup") && top.contains("DEMO"), "{top}");
         assert!(
-            bottom.contains("s Jira setup") && bottom.contains("g GitHub"),
+            bottom.contains("s Jira setup") && bottom.contains("] GitHub"),
             "{bottom}"
         );
 
         app.source = Source::GitHub;
         let (top, bottom) = header(&mut app)?;
-        assert!(top.contains("g Jira") && top.contains("GITHUB"), "{top}");
+        assert!(top.contains("[ Jira") && top.contains("GITHUB"), "{top}");
         assert!(!top.contains("Setup"), "{top}");
         assert!(
-            bottom.contains("g Jira") && !bottom.contains("setup"),
+            bottom.contains("[ Jira") && !bottom.contains("setup"),
             "{bottom}"
         );
         Ok(())

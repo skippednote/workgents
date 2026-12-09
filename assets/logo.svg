@@ -28,5 +28,5 @@
     </g>
   </g>
   <text x="130" y="76" class="word">workgents</text>
-  <text x="133" y="106" class="tag">Jira issue → git worktree → agent in Rex</text>
+  <text x="133" y="106" class="tag">Issue → git worktree → agent in Rex</text>
 </svg>
