@@ -1,4 +1,5 @@
 mod activity;
+mod cache;
 mod dashboard;
 mod issue_tree;
 mod mouse;
@@ -12,6 +13,7 @@ use self::mouse::ListId;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, Stdout},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -187,7 +189,12 @@ struct CachedIssues {
     issues: Arc<Vec<Issue>>,
     tree: Arc<IssueTree>,
     incomplete: bool,
+    /// When this run loaded it; `None` if it came from the saved cache.
+    fetched: Option<Instant>,
 }
+
+/// How long saved lists may lag behind the screen.
+const CACHE_SAVE_DELAY: Duration = Duration::from_secs(5);
 
 /// An issue key for a list inside its project: `#42` for GitHub, Jira keys unchanged.
 fn short_key(key: &str) -> &str {
@@ -238,6 +245,8 @@ struct App {
     issue_query: IssueQuery,
     issues: Arc<Vec<Issue>>,
     issues_incomplete: bool,
+    /// The issues shown are the pages so far; the rest are loading.
+    issues_partial: bool,
     issue_list: SearchList,
     issue_tree: Arc<IssueTree>,
     issue_flat: bool,
@@ -247,6 +256,14 @@ struct App {
     issue_cache: VecDeque<CachedIssues>,
     marked: BTreeSet<String>,
     projects_loading: bool,
+    /// When the open tab's project list was last requested.
+    projects_requested: Option<Instant>,
+    /// Where the lists are saved for the next launch; `None` in tests.
+    cache_path: Option<PathBuf>,
+    /// When to save the lists next; `None` while nothing changed.
+    cache_due: Option<Instant>,
+    /// Each tab's selected project, as saved.
+    saved_selection: BTreeMap<Source, String>,
     issues_pending: Option<(String, IssueQuery)>,
     issues_due: Option<Instant>,
     issues_error: Option<String>,
@@ -303,6 +320,7 @@ impl Default for App {
             issue_query: IssueQuery::default(),
             issues: Arc::default(),
             issues_incomplete: false,
+            issues_partial: false,
             issue_list: SearchList::default(),
             issue_tree: Arc::default(),
             issue_flat: false,
@@ -311,6 +329,10 @@ impl Default for App {
             issue_cache: VecDeque::new(),
             marked: BTreeSet::new(),
             projects_loading: false,
+            projects_requested: None,
+            cache_path: None,
+            cache_due: None,
+            saved_selection: BTreeMap::new(),
             issues_pending: None,
             issues_due: None,
             issues_error: None,
@@ -348,6 +370,9 @@ pub fn run(mut engine: Engine) -> anyhow::Result<()> {
     {
         app.protected_token_envs.insert(name.to_owned());
     }
+    // Show the last lists at once; fresh ones replace them as they load.
+    app.cache_path = Some(cache::path(&engine.state_dir));
+    app.restore_cache();
     if matches!(app.jira_config, JiraConfig::McpOAuth { .. }) {
         app.notice = Some((false, "Press s to sign in to Atlassian MCP.".into()));
         if app.can_forget_oauth() {
@@ -390,15 +415,18 @@ pub fn run(mut engine: Engine) -> anyhow::Result<()> {
         {
             dirty |= editor.form.poll();
         }
-        // Let rapid navigation settle and keep at most one request of each type in flight.
+        // Let rapid navigation settle. A new issue load stops the previous one.
         let now = Instant::now();
         if app.jira_setup.is_none()
             && app.mapping_editor.is_none()
-            && app.issues_pending.is_none()
+            && !app.waiting_for_jira()
             && app.issues_due.is_some_and(|due| due <= now)
         {
             app.load_issues(&engine);
             dirty = true;
+        }
+        if app.cache_due.is_some_and(|due| due <= now) {
+            app.save_cache();
         }
         if app.jira_setup.is_none()
             && app.page == Page::Rex
@@ -430,6 +458,7 @@ pub fn run(mut engine: Engine) -> anyhow::Result<()> {
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     if app.key(&engine, key) {
+                        app.save_cache();
                         return Ok(());
                     }
                     dirty = true;
@@ -460,6 +489,7 @@ pub fn run(mut engine: Engine) -> anyhow::Result<()> {
                     ) =>
                 {
                     if app.mouse(&engine, mouse) {
+                        app.save_cache();
                         return Ok(());
                     }
                     dirty = true;
@@ -690,6 +720,7 @@ impl App {
         let restoring = self.source == Source::Jira && self.jira_restoring;
         if !self.projects_loading && !restoring {
             self.projects_loading = self.send(engine, Action::Projects(self.source));
+            self.projects_requested = Some(Instant::now());
         }
     }
 
@@ -726,25 +757,147 @@ impl App {
     }
 
     fn reset_issues(&mut self) {
-        let cached = self.project().and_then(|project| {
+        let project = self.project().map(|project| project.key.clone());
+        let cached = project.as_deref().and_then(|project| {
             self.issue_cache
                 .iter()
-                .find(|entry| entry.project == project.key && entry.query == self.issue_query)
+                .find(|entry| entry.project == project && entry.query == self.issue_query)
+                .cloned()
         });
-        self.issues = cached
-            .map(|entry| Arc::clone(&entry.issues))
-            .unwrap_or_default();
-        self.issue_tree = cached
-            .map(|entry| Arc::clone(&entry.tree))
-            .unwrap_or_default();
-        self.issues_incomplete = cached.is_some_and(|entry| entry.incomplete);
+        // A filter narrower than a complete list this run loaded needs no new search.
+        let mut fetch = true;
+        let (issues, tree, incomplete) = match cached {
+            Some(entry) => (entry.issues, entry.tree, entry.incomplete),
+            None => match project.as_deref().and_then(|p| self.narrowed_issues(p)) {
+                Some((issues, live)) => {
+                    fetch = !live;
+                    let tree = Arc::new(IssueTree::new(&issues));
+                    (Arc::new(issues), tree, false)
+                }
+                None => Default::default(),
+            },
+        };
+        self.issues = issues;
+        self.issue_tree = tree;
+        self.issues_incomplete = incomplete;
+        self.issues_partial = false;
         self.rebuild_issue_rows(None, None);
         if !self.marked.is_empty() {
             self.notice = Some((false, "Marks cleared: project or filter changed.".into()));
             self.marked.clear();
         }
         self.issues_error = None;
-        self.issues_due = Some(Instant::now() + SELECTION_DELAY);
+        self.issues_due = fetch.then(|| Instant::now() + SELECTION_DELAY);
+    }
+
+    /// The current filters applied to a complete list of the same project and sprint
+    /// filter for every status and assignee, and whether this run loaded that list.
+    /// `None` if there is no such list or it can't tell which issues are yours.
+    fn narrowed_issues(&self, project: &str) -> Option<(Vec<Issue>, bool)> {
+        let query = self.issue_query;
+        let wide = IssueQuery {
+            filter: query.filter,
+            mine: false,
+            status: IssueStatus::All,
+        };
+        if query == wide {
+            return None;
+        }
+        let base = self
+            .issue_cache
+            .iter()
+            .find(|entry| entry.project == project && entry.query == wide && !entry.incomplete)?;
+        let mut issues = Vec::new();
+        for issue in base.issues.iter() {
+            if query.status != IssueStatus::All && issue.category != Some(query.status) {
+                continue;
+            }
+            if query.mine && !issue.mine? {
+                continue;
+            }
+            issues.push(issue.clone());
+        }
+        Some((issues, base.fetched.is_some()))
+    }
+
+    /// Jira issues wait while the Keychain sign-in is being restored.
+    fn waiting_for_jira(&self) -> bool {
+        self.jira_restoring && self.project().is_some_and(|p| !github::valid_repo(&p.key))
+    }
+
+    fn cache_changed(&mut self) {
+        if self.cache_path.is_some() && self.cache_due.is_none() {
+            self.cache_due = Some(Instant::now() + CACHE_SAVE_DELAY);
+        }
+    }
+
+    /// Show the lists saved by the last run, if they came from the same Jira settings.
+    fn restore_cache(&mut self) {
+        let Some(saved) = self.cache_path.as_deref().and_then(cache::load) else {
+            return;
+        };
+        let same_jira = saved.jira == self.jira_config.identity();
+        let usable = |key: &str| same_jira || github::valid_repo(key);
+        for entry in saved.issues {
+            if usable(&entry.project) {
+                self.issue_cache.push_back(CachedIssues {
+                    project: entry.project,
+                    query: entry.query,
+                    tree: Arc::new(IssueTree::new(&entry.issues)),
+                    issues: Arc::new(entry.issues),
+                    incomplete: entry.incomplete,
+                    fetched: None,
+                });
+            }
+        }
+        let mut projects = saved.projects;
+        self.saved_selection = saved.selected;
+        if !same_jira {
+            projects.remove(&Source::Jira);
+            self.saved_selection.remove(&Source::Jira);
+        }
+        self.other_projects = projects.remove(&self.source.other()).unwrap_or_default();
+        self.projects = projects.remove(&self.source).unwrap_or_default();
+        let selected = self.saved_selection.get(&self.source).cloned();
+        self.rebuild_projects(selected.as_deref(), None);
+        self.reset_issues();
+    }
+
+    /// Save the lists for the next launch. Failing to save only costs that head start.
+    fn save_cache(&mut self) {
+        self.cache_due = None;
+        let Some(path) = self.cache_path.clone() else {
+            return;
+        };
+        if let Some(project) = self.project() {
+            self.saved_selection
+                .insert(self.source, project.key.clone());
+        }
+        let mut saved = cache::Saved::new(self.jira_config.identity());
+        saved.projects.insert(self.source, self.projects.clone());
+        saved
+            .projects
+            .insert(self.source.other(), self.other_projects.clone());
+        saved.selected = self.saved_selection.clone();
+        saved.issues = self
+            .issue_cache
+            .iter()
+            .map(|entry| cache::SavedIssues {
+                project: entry.project.clone(),
+                query: entry.query,
+                issues: entry.issues.to_vec(),
+                incomplete: entry.incomplete,
+            })
+            .collect();
+        let _ = cache::save(&path, &saved);
+    }
+
+    /// Drop saved Jira lists: the Jira site changed or the sign-in was forgotten.
+    fn forget_jira_lists(&mut self) {
+        self.issue_cache
+            .retain(|entry| github::valid_repo(&entry.project));
+        self.saved_selection.remove(&Source::Jira);
+        self.cache_changed();
     }
 
     /// Cycle All types → each type present in the loaded issues, epics first.
@@ -824,7 +977,6 @@ impl App {
         self.search = None;
         self.project_list = SearchList::default();
         self.issue_list = SearchList::default();
-        self.issue_cache.clear();
         self.collapsed_issues.clear();
         self.issue_preview = None;
         self.projects = projects;
@@ -834,14 +986,78 @@ impl App {
         self.reset_issues();
     }
 
-    fn apply_jira_connection(&mut self, connection: JiraConnection) {
-        self.jira_config = connection.config;
-        if self.source == Source::Jira {
-            self.set_projects(connection.projects);
-        } else {
-            self.other_projects = connection.projects;
+    /// Use a Jira connection. A restored one keeps the selected project, since its
+    /// projects were most likely already showing from the saved lists.
+    fn apply_jira_connection(&mut self, connection: JiraConnection, restored: bool) {
+        if connection.config.identity() != self.jira_config.identity() {
+            self.forget_jira_lists();
         }
+        self.jira_config = connection.config;
+        if self.source != Source::Jira {
+            self.other_projects = connection.projects;
+        } else if restored {
+            self.show_projects(connection.projects, false);
+        } else {
+            self.set_projects(connection.projects);
+        }
+        self.cache_changed();
         self.notice = Some(connection.notice);
+    }
+
+    /// Replace the open tab's projects, keeping the selection where possible.
+    fn show_projects(&mut self, projects: Vec<Project>, more: bool) {
+        let previous = self.project().map(|p| p.key.clone());
+        let draft_key = self
+            .search
+            .as_ref()
+            .filter(|search| !search.issues)
+            .and_then(|search| search.draft.selected(&self.projects))
+            .map(|p| p.key.clone());
+        self.projects = projects;
+        self.rebuild_projects(previous.as_deref(), draft_key.as_deref());
+        if previous.as_deref() != self.project().map(|p| p.key.as_str()) {
+            self.reset_issues();
+            return;
+        }
+        // Same project: refresh its issues unless they are loading or arrived since this
+        // project list was requested.
+        let project = previous.unwrap_or_default();
+        let query = self.issue_query;
+        let loading = self.issues_due.is_some()
+            || self.issues_pending.as_ref() == Some(&(project.clone(), query));
+        let fresh = self.issue_cache.iter().any(|entry| {
+            entry.project == project
+                && entry.query == query
+                && entry.fetched.is_some_and(|at| {
+                    self.projects_requested
+                        .is_none_or(|requested| at >= requested)
+                })
+        });
+        if !loading && !(fresh || more) {
+            self.issues_due = Some(Instant::now());
+        }
+    }
+
+    /// Show issues, keeping the selected issue and marks that are still listed.
+    fn show_issues(&mut self, issues: Arc<Vec<Issue>>, tree: Arc<IssueTree>, incomplete: bool) {
+        let previous = self
+            .issue_list
+            .selected(&self.issues)
+            .map(|issue| issue.key.clone());
+        let draft_key = self
+            .search
+            .as_ref()
+            .filter(|search| search.issues)
+            .and_then(|search| search.draft.selected(&self.issues))
+            .map(|issue| issue.key.clone());
+        self.issues = issues;
+        self.issue_tree = tree;
+        self.issues_incomplete = incomplete;
+        if !self.marked.is_empty() {
+            let loaded: BTreeSet<_> = self.issues.iter().map(|i| i.key.as_str()).collect();
+            self.marked.retain(|key| loaded.contains(key.as_str()));
+        }
+        self.rebuild_issue_rows(previous.as_deref(), draft_key.as_deref());
     }
 
     fn receive(&mut self, reply: Reply) {
@@ -859,7 +1075,7 @@ impl App {
                         self.jira_setup = None;
                         self.jira_setup_error = None;
                         self.page = Page::Projects;
-                        self.apply_jira_connection(connection);
+                        self.apply_jira_connection(connection, false);
                     }
                     Err(error) => self.jira_setup_error = Some(error),
                 }
@@ -867,7 +1083,7 @@ impl App {
             Reply::JiraRestored(result) => {
                 self.jira_restoring = false;
                 match result {
-                    Ok(Some(connection)) => self.apply_jira_connection(connection),
+                    Ok(Some(connection)) => self.apply_jira_connection(connection, true),
                     Ok(None) => {
                         self.notice = Some((false, "Press s to sign in to Atlassian MCP.".into()))
                     }
@@ -885,6 +1101,7 @@ impl App {
                 } else {
                     self.other_projects.clear();
                 }
+                self.forget_jira_lists();
                 self.notice = Some(match result {
                     Ok(()) => (
                         false,
@@ -898,29 +1115,32 @@ impl App {
                     ),
                 });
             }
-            Reply::Projects { source, result } if source != self.source => {
+            Reply::Projects {
+                source,
+                result,
+                more,
+            } if source != self.source => {
                 // A load for the tab you just left: keep it for switching back.
                 if let Ok(projects) = result {
                     self.other_projects = projects;
+                    if !more {
+                        self.cache_changed();
+                    }
                 }
             }
-            Reply::Projects { source, result } => {
-                self.projects_loading = false;
+            Reply::Projects {
+                source,
+                result,
+                more,
+            } => {
+                if !more {
+                    self.projects_loading = false;
+                }
                 match result {
                     Ok(projects) => {
-                        let previous = self.project().map(|p| p.key.clone());
-                        let draft_key = self
-                            .search
-                            .as_ref()
-                            .filter(|search| !search.issues)
-                            .and_then(|search| search.draft.selected(&self.projects))
-                            .map(|p| p.key.clone());
-                        self.projects = projects;
-                        self.rebuild_projects(previous.as_deref(), draft_key.as_deref());
-                        if previous.as_deref() == self.project().map(|p| p.key.as_str()) {
-                            self.issues_due = Some(Instant::now());
-                        } else {
-                            self.reset_issues();
+                        self.show_projects(projects, more);
+                        if !more {
+                            self.cache_changed();
                         }
                     }
                     Err(error) => {
@@ -932,22 +1152,37 @@ impl App {
                 project,
                 query,
                 result,
+                more,
             } => {
-                if self
+                let pending = self
                     .issues_pending
                     .as_ref()
-                    .is_some_and(|(key, pending)| *key == project && *pending == query)
-                {
-                    self.issues_pending = None;
-                }
+                    .is_some_and(|(key, pending)| *key == project && *pending == query);
                 let current =
                     self.project().is_some_and(|p| p.key == project) && self.issue_query == query;
+                if more {
+                    // Show pages as they arrive, unless a saved list is already showing.
+                    if pending
+                        && current
+                        && (self.issues_partial || self.issues.is_empty())
+                        && let Ok(listing) = result
+                    {
+                        let tree = Arc::new(IssueTree::new(&listing.issues));
+                        self.show_issues(Arc::new(listing.issues), tree, true);
+                        self.issues_partial = true;
+                    }
+                    return;
+                }
+                if pending {
+                    self.issues_pending = None;
+                }
                 let result = result.map(|IssueListing { issues, incomplete }| CachedIssues {
                     project,
                     query,
                     tree: Arc::new(IssueTree::new(&issues)),
                     issues: Arc::new(issues),
                     incomplete,
+                    fetched: Some(Instant::now()),
                 });
                 if let Ok(listing) = &result {
                     const CACHE_LIMIT: usize = 8;
@@ -957,31 +1192,15 @@ impl App {
                     if self.issue_cache.len() > CACHE_LIMIT {
                         self.issue_cache.pop_front();
                     }
+                    self.cache_changed();
                 }
                 if !current {
                     return;
                 }
                 match result {
                     Ok(listing) => {
-                        let previous = self
-                            .issue_list
-                            .selected(&self.issues)
-                            .map(|issue| issue.key.clone());
-                        let draft_key = self
-                            .search
-                            .as_ref()
-                            .filter(|search| search.issues)
-                            .and_then(|search| search.draft.selected(&self.issues))
-                            .map(|issue| issue.key.clone());
-                        self.issues = listing.issues;
-                        self.issue_tree = listing.tree;
-                        self.issues_incomplete = listing.incomplete;
-                        if !self.marked.is_empty() {
-                            let loaded: BTreeSet<_> =
-                                self.issues.iter().map(|i| i.key.as_str()).collect();
-                            self.marked.retain(|key| loaded.contains(key.as_str()));
-                        }
-                        self.rebuild_issue_rows(previous.as_deref(), draft_key.as_deref());
+                        self.show_issues(listing.issues, listing.tree, listing.incomplete);
+                        self.issues_partial = false;
                         self.issues_error = None;
                     }
                     Err(error) => self.issues_error = Some(error),
@@ -2231,6 +2450,7 @@ mod tests {
         Reply::Projects {
             source: Source::Jira,
             result,
+            more: false,
         }
     }
 
@@ -2247,6 +2467,7 @@ mod tests {
         app.receive(Reply::Projects {
             source: Source::GitHub,
             result: Ok(vec![project("o/r")]),
+            more: false,
         });
         assert_eq!(app.projects[0].key, "APP");
         app.toggle_source(&engine);
@@ -2325,6 +2546,7 @@ mod tests {
             parent: None,
             issue_type: None,
             category: None,
+            mine: None,
         };
         let reply = || Reply::Issues {
             project: "ARCADE".into(),
@@ -2333,6 +2555,7 @@ mod tests {
                 issues: vec![issue()],
                 incomplete: true,
             }),
+            more: false,
         };
         app.receive(reply());
         assert_eq!(app.issues.len(), 1);
@@ -2375,9 +2598,11 @@ mod tests {
                     parent: None,
                     issue_type: None,
                     category: None,
+                    mine: None,
                 }],
                 incomplete: false,
             }),
+            more: false,
         };
         app.receive(reply("APP"));
         let cached = Arc::clone(&app.issues);
@@ -2398,7 +2623,193 @@ mod tests {
         assert!(!Arc::ptr_eq(&cached, &app.issues)); // The late result updated APP's cache.
         let projects = std::mem::take(&mut app.projects);
         app.set_projects(projects);
-        assert!(app.issues.is_empty()); // Never reuse results across Jira connections.
+        assert_eq!(app.issues.len(), 1, "a tab switch keeps the lists");
+        let projects = std::mem::take(&mut app.projects);
+        app.apply_jira_connection(
+            JiraConnection {
+                config: JiraConfig::McpOAuth {
+                    cloud_id: "another-site".into(),
+                },
+                projects,
+                notice: (false, String::new()),
+            },
+            false,
+        );
+        assert!(app.issues.is_empty()); // Never reuse results across Jira sites.
+    }
+
+    fn listing(project: &str, query: IssueQuery, issues: Vec<Issue>, more: bool) -> Reply {
+        Reply::Issues {
+            project: project.into(),
+            query,
+            result: Ok(IssueListing {
+                issues,
+                incomplete: more,
+            }),
+            more,
+        }
+    }
+
+    fn issue(key: &str, category: IssueStatus, mine: Option<bool>) -> Issue {
+        Issue {
+            key: key.into(),
+            summary: key.into(),
+            status: category.label().into(),
+            category: Some(category),
+            mine,
+            ..Issue::default()
+        }
+    }
+
+    #[test]
+    fn narrower_filters_use_a_complete_list_without_searching_again() {
+        let mut app = App {
+            browse_projects: true,
+            ..App::default()
+        };
+        app.receive(jira_projects(Ok(vec![Project {
+            key: "APP".into(),
+            name: "App".into(),
+        }])));
+        let all = IssueQuery::default();
+        app.issues_pending = Some(("APP".into(), all));
+        app.receive(listing(
+            "APP",
+            all,
+            vec![
+                issue("APP-1", IssueStatus::Todo, Some(true)),
+                issue("APP-2", IssueStatus::Done, Some(true)),
+                issue("APP-3", IssueStatus::Todo, Some(false)),
+            ],
+            false,
+        ));
+        let keys = |app: &App| app.issues.iter().map(|i| i.key.clone()).collect::<Vec<_>>();
+
+        app.set_issue_query(IssueQuery {
+            mine: true,
+            status: IssueStatus::Todo,
+            ..all
+        });
+        assert_eq!(keys(&app), ["APP-1"]);
+        assert!(app.issues_due.is_none(), "no new search");
+
+        app.set_issue_query(IssueQuery {
+            status: IssueStatus::Done,
+            ..all
+        });
+        assert_eq!(keys(&app), ["APP-2"]);
+        assert!(app.issues_due.is_none());
+
+        // A sprint filter is Jira's to apply.
+        app.set_issue_query(IssueQuery {
+            filter: IssueFilter::ActiveSprint,
+            ..all
+        });
+        assert!(app.issues.is_empty());
+        assert!(app.issues_due.is_some());
+
+        // An unknown assignee means Mine must be searched.
+        app.set_issue_query(all);
+        app.receive(listing(
+            "APP",
+            all,
+            vec![issue("APP-1", IssueStatus::Todo, None)],
+            false,
+        ));
+        app.issues_due = None;
+        app.set_issue_query(IssueQuery { mine: true, ..all });
+        assert!(app.issues_due.is_some());
+    }
+
+    #[test]
+    fn issue_pages_show_as_they_arrive_unless_a_saved_list_is_up() {
+        let mut app = App {
+            browse_projects: true,
+            ..App::default()
+        };
+        app.receive(jira_projects(Ok(vec![Project {
+            key: "APP".into(),
+            name: "App".into(),
+        }])));
+        let query = IssueQuery::default();
+        let page = |n: usize| {
+            (1..=n)
+                .map(|i| issue(&format!("APP-{i}"), IssueStatus::Todo, None))
+                .collect::<Vec<_>>()
+        };
+        app.issues_pending = Some(("APP".into(), query));
+        app.receive(listing("APP", query, page(1), true));
+        assert_eq!(app.issues.len(), 1);
+        assert!(app.issues_partial && app.issues_pending.is_some());
+        app.receive(listing("APP", query, page(2), true));
+        assert_eq!(app.issues.len(), 2);
+        app.receive(listing("APP", query, page(3), false));
+        assert_eq!(app.issues.len(), 3);
+        assert!(!app.issues_partial && app.issues_pending.is_none());
+
+        // A full list is already showing: pages wait for the complete result.
+        app.issues_pending = Some(("APP".into(), query));
+        app.receive(listing("APP", query, page(1), true));
+        assert_eq!(app.issues.len(), 3);
+        app.receive(listing("APP", query, page(4), false));
+        assert_eq!(app.issues.len(), 4);
+    }
+
+    #[test]
+    fn saved_lists_come_back_on_the_next_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = cache::path(dir.path());
+        let mut app = App {
+            browse_projects: true,
+            cache_path: Some(path.clone()),
+            ..App::default()
+        };
+        app.receive(jira_projects(Ok(["APP", "WEB"]
+            .into_iter()
+            .map(|key| Project {
+                key: key.into(),
+                name: key.into(),
+            })
+            .collect())));
+        app.project_list.cursor.select(Some(1));
+        let query = IssueQuery::default();
+        app.receive(listing(
+            "WEB",
+            query,
+            vec![issue("WEB-7", IssueStatus::Todo, None)],
+            false,
+        ));
+        assert!(app.cache_due.is_some());
+        app.save_cache();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(&path).unwrap().permissions()
+            ) & 0o777,
+            0o600
+        );
+
+        let mut next = App {
+            browse_projects: true,
+            cache_path: Some(path.clone()),
+            ..App::default()
+        };
+        next.restore_cache();
+        assert_eq!(next.projects.len(), 2);
+        assert_eq!(next.project().unwrap().key, "WEB", "selection restored");
+        assert_eq!(next.issues[0].key, "WEB-7");
+        assert!(next.issues_due.is_some(), "and refreshed");
+
+        // Lists from another Jira site are not shown.
+        let mut other = App {
+            browse_projects: true,
+            cache_path: Some(path),
+            jira_config: JiraConfig::McpOAuth {
+                cloud_id: "another-site".into(),
+            },
+            ..App::default()
+        };
+        other.restore_cache();
+        assert!(other.projects.is_empty() && other.issue_cache.is_empty());
     }
 
     #[test]
@@ -2514,6 +2925,7 @@ mod tests {
             parent: None,
             issue_type: None,
             category: None,
+            mine: None,
         };
         let beta = || Issue {
             key: "APP-2".into(),
@@ -2522,6 +2934,7 @@ mod tests {
             parent: None,
             issue_type: None,
             category: None,
+            mine: None,
         };
         let reply = |issues| Reply::Issues {
             project: "APP".into(),
@@ -2533,6 +2946,7 @@ mod tests {
                 issues,
                 incomplete: false,
             }),
+            more: false,
         };
         app.receive(reply(vec![alpha(), beta()]));
         app.marked.insert("APP-1".into());

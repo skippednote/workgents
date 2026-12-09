@@ -217,7 +217,9 @@ impl App {
                 .as_ref()
                 .map(|error| format!("Refresh failed: {error}"))
                 .or_else(|| {
-                    if loading {
+                    if loading && self.issues_partial {
+                        Some(format!("Loading more issues… {loaded} so far"))
+                    } else if loading {
                         Some("Refreshing issues…".into())
                     } else if self.issues_incomplete {
                         Some("Partial results · more issues may exist".into())
@@ -624,6 +626,7 @@ mod tests {
                     parent: None,
                     issue_type: None,
                     category: None,
+                    mine: None,
                 },
                 Issue {
                     key: "APP-123".into(),
@@ -632,6 +635,7 @@ mod tests {
                     parent: None,
                     issue_type: None,
                     category: None,
+                    mine: None,
                 },
             ]
             .into(),
@@ -667,6 +671,7 @@ mod tests {
                     parent: None,
                     issue_type: None,
                     category: None,
+                    mine: None,
                 })
                 .collect(),
         );
@@ -802,6 +807,7 @@ mod tests {
             parent: parent.map(Into::into),
             issue_type: Some(kind.into()),
             category: None,
+            mine: None,
         };
         let mut app = App {
             issues: Arc::new(vec![

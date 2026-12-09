@@ -249,6 +249,7 @@ mod tests {
             parent: parent.map(str::to_owned),
             issue_type: None,
             category: None,
+            mine: None,
         }
     }
 

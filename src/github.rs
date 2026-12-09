@@ -3,10 +3,10 @@
 //! Tickets are `owner/repo#42`. The token comes from `[github] token_env`, then
 //! `GH_TOKEN` or `GITHUB_TOKEN`, then `gh auth token`; it is never written anywhere.
 
-use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -95,7 +95,7 @@ pub struct GitHub {
     token: Zeroizing<String>,
     /// Where the token came from, for messages: `gh` or a variable name.
     pub source: String,
-    login: OnceCell<String>,
+    login: OnceLock<String>,
 }
 
 impl GitHub {
@@ -114,7 +114,7 @@ impl GitHub {
             client,
             token,
             source,
-            login: OnceCell::new(),
+            login: OnceLock::new(),
         })
     }
 
@@ -165,7 +165,12 @@ impl GitHub {
 
     /// Repositories you own, collaborate on or reach through an organization, most recently
     /// pushed first, plus every repository in `known` that the listing missed.
-    pub fn projects<'a>(&self, known: impl IntoIterator<Item = &'a str>) -> Result<Vec<Project>> {
+    /// `on_page` sees the repositories so far after each page that has more to come.
+    pub fn projects<'a>(
+        &self,
+        known: impl IntoIterator<Item = &'a str>,
+        on_page: &mut dyn FnMut(&[Project]),
+    ) -> Result<Vec<Project>> {
         const QUERY: &str = "query($cursor: String) { viewer { repositories(first: 100, after: $cursor, \
             affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER], \
             ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER], \
@@ -180,42 +185,59 @@ impl GitHub {
         struct Viewer {
             repositories: Page<Repo>,
         }
+        let known: BTreeSet<&str> = known.into_iter().filter(|key| valid_repo(key)).collect();
+        // Onboarded and mapped repositories the listing has not reached yet go last.
+        let with_known =
+            |listed: &[Project]| {
+                let keys: BTreeSet<&str> = listed.iter().map(|p| p.key.as_str()).collect();
+                let mut projects = listed.to_vec();
+                projects.extend(known.iter().filter(|key| !keys.contains(*key)).map(|key| {
+                    Project {
+                        key: (*key).to_owned(),
+                        name: NO_DESCRIPTION.into(),
+                    }
+                }));
+                projects
+            };
         let mut projects = Vec::new();
         let mut cursor = None::<String>;
-        for _ in 0..REPO_PAGES {
+        for i in 0..REPO_PAGES {
             let data: Data = self.graphql(QUERY, json!({ "cursor": cursor }))?;
             let page = data.viewer.repositories;
             projects.extend(page.nodes.into_iter().filter_map(Repo::project));
             match page.page_info.next() {
-                Some(next) => cursor = Some(next),
-                None => break,
+                Some(next) if i + 1 < REPO_PAGES => {
+                    on_page(&with_known(&projects));
+                    cursor = Some(next);
+                }
+                _ => break,
             }
         }
-        let listed: BTreeSet<String> = projects.iter().map(|p| p.key.clone()).collect();
-        let missing: BTreeSet<&str> = known
-            .into_iter()
-            .filter(|key| valid_repo(key) && !listed.contains(*key))
-            .collect();
-        projects.extend(missing.into_iter().map(|key| Project {
-            key: key.to_owned(),
-            name: NO_DESCRIPTION.into(),
-        }));
-        Ok(projects)
+        Ok(with_known(&projects))
     }
 
     /// Issues (never pull requests), most recently updated first. GitHub has no sprints, so
-    /// `query.filter` is ignored.
-    pub fn issues(&self, repo: &str, query: IssueQuery) -> Result<IssueListing> {
+    /// `query.filter` is ignored. `on_page` sees the issues so far after each page that has
+    /// more to come; returning false stops and returns them as incomplete.
+    pub fn issues(
+        &self,
+        repo: &str,
+        query: IssueQuery,
+        on_page: &mut dyn FnMut(&[Issue]) -> bool,
+    ) -> Result<IssueListing> {
         const QUERY: &str = "query($owner: String!, $name: String!, $cursor: String, \
-            $states: [IssueState!], $filter: IssueFilters) { repository(owner: $owner, name: $name) { \
+            $states: [IssueState!], $filter: IssueFilters) { viewer { login } \
+            repository(owner: $owner, name: $name) { \
             issues(first: 100, after: $cursor, states: $states, filterBy: $filter, \
             orderBy: {field: UPDATED_AT, direction: DESC}) { \
             pageInfo { hasNextPage endCursor } \
             nodes { number title state stateReason issueType { name } \
             parent { number repository { nameWithOwner } } \
-            assignees { totalCount } labels(first: 20) { nodes { name } } } } } }";
+            assignees(first: 10) { totalCount nodes { login } } \
+            labels(first: 20) { nodes { name } } } } } }";
         #[derive(Deserialize)]
         struct Data {
+            viewer: Login,
             repository: Option<Repository>,
         }
         #[derive(Deserialize)]
@@ -242,6 +264,7 @@ impl GitHub {
                 json!({ "owner": owner, "name": name, "cursor": cursor,
                         "states": states, "filter": filter }),
             )?;
+            let login = self.login.get_or_init(|| data.viewer.login);
             let page = data
                 .repository
                 .with_context(|| format!("GitHub repository {repo} not found or not visible"))?
@@ -249,12 +272,13 @@ impl GitHub {
             issues.extend(
                 page.nodes
                     .into_iter()
-                    .map(|issue| issue.into_issue(repo))
+                    .map(|issue| issue.into_issue(repo, login))
                     .filter(|issue| {
                         query.status == IssueStatus::All || issue.category == Some(query.status)
                     }),
             );
             match page.page_info.next() {
+                Some(_) if !on_page(&issues) => break,
                 Some(next) => cursor = Some(next),
                 None => {
                     return Ok(IssueListing {
@@ -369,8 +393,13 @@ struct GitHubIssue {
     state_reason: Option<String>,
     issue_type: Option<Named>,
     parent: Option<Parent>,
-    assignees: Count,
+    assignees: Assignees,
     labels: Nodes<Named>,
+}
+
+#[derive(Deserialize)]
+struct Login {
+    login: String,
 }
 
 #[derive(Deserialize)]
@@ -392,8 +421,21 @@ struct ParentRepo {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Count {
+struct Assignees {
     total_count: u64,
+    #[serde(default)]
+    nodes: Vec<Login>,
+}
+
+impl Assignees {
+    /// Whether `login` is assigned; `None` if the list was cut short without it.
+    fn include(&self, login: &str) -> Option<bool> {
+        if self.nodes.iter().any(|node| node.login == login) {
+            Some(true)
+        } else {
+            (self.total_count <= self.nodes.len() as u64).then_some(false)
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -402,7 +444,7 @@ struct Nodes<T> {
 }
 
 impl GitHubIssue {
-    fn into_issue(self, repo: &str) -> Issue {
+    fn into_issue(self, repo: &str, login: &str) -> Issue {
         let labels: Vec<String> = self
             .labels
             .nodes
@@ -442,6 +484,7 @@ impl GitHubIssue {
                 .map(|p| format!("{}#{}", p.repository.name_with_owner, p.number)),
             issue_type: Some(issue_type.unwrap_or_else(|| "Issue".into())),
             category: Some(category),
+            mine: self.assignees.include(login),
         }
     }
 }
@@ -488,7 +531,29 @@ mod tests {
     fn issue(value: Value) -> Issue {
         serde_json::from_value::<GitHubIssue>(value)
             .unwrap()
-            .into_issue("o/r")
+            .into_issue("o/r", "me")
+    }
+
+    #[test]
+    fn mine_is_known_only_from_a_full_assignee_list() {
+        let assigned = |total: u64, logins: &[&str]| {
+            issue(json!({
+                "number": 1, "title": "T", "state": "OPEN", "stateReason": null,
+                "issueType": null, "parent": null, "labels": {"nodes": []},
+                "assignees": {"totalCount": total,
+                    "nodes": logins.iter().map(|l| json!({"login": l})).collect::<Vec<_>>()},
+            }))
+            .mine
+        };
+        assert_eq!(assigned(0, &[]), Some(false));
+        assert_eq!(assigned(1, &["me"]), Some(true));
+        assert_eq!(assigned(2, &["you", "them"]), Some(false));
+        assert_eq!(
+            assigned(11, &["you"]),
+            None,
+            "a cut-short list cannot rule you out"
+        );
+        assert_eq!(assigned(11, &["me"]), Some(true));
     }
 
     #[test]

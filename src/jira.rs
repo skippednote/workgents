@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 use std::io::BufRead;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use reqwest::{Method, Url};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -85,6 +86,16 @@ impl JiraConfig {
         }
     }
 
+    /// Which Jira site these settings reach, to tell whether saved lists still apply.
+    pub fn identity(&self) -> String {
+        match self {
+            Self::Demo => "demo".into(),
+            Self::Rest { base_url, .. } => format!("rest {base_url}"),
+            Self::Mcp { url, cloud_id, .. } => format!("mcp {url} {cloud_id}"),
+            Self::McpOAuth { cloud_id } => format!("oauth {cloud_id}"),
+        }
+    }
+
     pub fn token_env(&self) -> Option<&str> {
         match self {
             Self::Demo | Self::McpOAuth { .. } => None,
@@ -93,13 +104,13 @@ impl JiraConfig {
     }
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Project {
     pub key: String,
     pub name: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Issue {
     pub key: String,
     pub summary: String,
@@ -108,6 +119,9 @@ pub struct Issue {
     pub issue_type: Option<String>,
     /// Jira's status category; `All` never appears here.
     pub category: Option<IssueStatus>,
+    /// Assigned to you; `None` when the source could not tell.
+    #[serde(default)]
+    pub mine: Option<bool>,
 }
 
 pub struct IssueListing {
@@ -115,7 +129,7 @@ pub struct IssueListing {
     pub incomplete: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub enum IssueFilter {
     ActiveSprint,
     Backlog,
@@ -142,14 +156,14 @@ impl IssueFilter {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct IssueQuery {
     pub filter: IssueFilter,
     pub mine: bool,
     pub status: IssueStatus,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub enum IssueStatus {
     #[default]
     All,
@@ -175,7 +189,8 @@ impl IssueStatus {
     }
 }
 
-pub struct Jira(Backend);
+/// A Jira client and, once looked up, your account ID (for Mine).
+pub struct Jira(Backend, OnceLock<Option<String>>);
 
 enum Backend {
     Demo,
@@ -193,41 +208,44 @@ impl Jira {
     }
 
     pub fn with_token(config: JiraConfig, token: Option<Zeroizing<String>>) -> Result<Self> {
-        Ok(Self(match config {
-            JiraConfig::Demo => Backend::Demo,
-            JiraConfig::Rest {
-                base_url,
-                email,
-                token_env,
-            } => Backend::Rest(Http::new(&base_url, &token_env, Some(email), token, false)?),
-            JiraConfig::Mcp {
-                url,
-                cloud_id,
-                token_env,
-                email,
-            } => {
-                ensure!(!cloud_id.trim().is_empty(), "Jira MCP cloud_id is empty");
-                Backend::Mcp {
-                    http: Http::new(&url, &token_env, email, token, true)?,
+        Ok(Self(
+            match config {
+                JiraConfig::Demo => Backend::Demo,
+                JiraConfig::Rest {
+                    base_url,
+                    email,
+                    token_env,
+                } => Backend::Rest(Http::new(&base_url, &token_env, Some(email), token, false)?),
+                JiraConfig::Mcp {
+                    url,
                     cloud_id,
-                    oauth: false,
+                    token_env,
+                    email,
+                } => {
+                    ensure!(!cloud_id.trim().is_empty(), "Jira MCP cloud_id is empty");
+                    Backend::Mcp {
+                        http: Http::new(&url, &token_env, email, token, true)?,
+                        cloud_id,
+                        oauth: false,
+                    }
                 }
-            }
-            JiraConfig::McpOAuth { cloud_id } => {
-                let token = token.context("Press s and Enter to sign in to Atlassian MCP")?;
-                Backend::Mcp {
-                    http: Http::new(
-                        ATLASSIAN_MCP_V2,
-                        DEFAULT_TOKEN_ENVS[1],
-                        None,
-                        Some(token),
-                        true,
-                    )?,
-                    cloud_id,
-                    oauth: true,
+                JiraConfig::McpOAuth { cloud_id } => {
+                    let token = token.context("Press s and Enter to sign in to Atlassian MCP")?;
+                    Backend::Mcp {
+                        http: Http::new(
+                            ATLASSIAN_MCP_V2,
+                            DEFAULT_TOKEN_ENVS[1],
+                            None,
+                            Some(token),
+                            true,
+                        )?,
+                        cloud_id,
+                        oauth: true,
+                    }
                 }
-            }
-        }))
+            },
+            OnceLock::new(),
+        ))
     }
 
     pub fn connect_projects(&mut self) -> Result<Vec<Project>> {
@@ -320,16 +338,94 @@ impl Jira {
         }
     }
 
-    pub fn issues(&self, project: &str, query: IssueQuery) -> Result<IssueListing> {
+    /// Every matching issue. `on_page` sees the issues so far after each page that has
+    /// more to come; returning false stops the search and returns them as incomplete.
+    pub fn issues(
+        &self,
+        project: &str,
+        query: IssueQuery,
+        on_page: &mut dyn FnMut(&[Issue]) -> bool,
+    ) -> Result<IssueListing> {
+        std::thread::scope(|scope| {
+            // Look up your account alongside the first page, once per client.
+            let lookup = self.1.get().is_none().then(|| scope.spawn(|| self.me()));
+            let (mut listing, assignees) = self.search_issues(project, query, on_page)?;
+            let me = match lookup {
+                Some(lookup) => lookup.join().ok().flatten(),
+                None => self.me(),
+            };
+            // Mark your issues so Mine can be applied to this list without another search.
+            for (issue, assignee) in listing.issues.iter_mut().zip(assignees) {
+                issue.mine = match assignee {
+                    Assignee::Unknown => None,
+                    Assignee::Nobody => Some(false),
+                    Assignee::Account(id) => me.map(|me| me == id),
+                };
+            }
+            Ok(listing)
+        })
+    }
+
+    /// Your account ID, looked up once per client; `None` if Jira would not say.
+    fn me(&self) -> Option<&str> {
+        self.1.get_or_init(|| self.account_id().ok()).as_deref()
+    }
+
+    fn account_id(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Account {
+            #[serde(rename = "accountId", alias = "account_id")]
+            account_id: String,
+        }
+        let account: Account = match &self.0 {
+            Backend::Demo => return Ok(DEMO_ACCOUNT.into()),
+            Backend::Rest(http) => send(
+                http.request_until(Method::GET, http.rest_url("myself"), None)?
+                    .header(ACCEPT, "application/json"),
+                "Jira REST account",
+            )?
+            .json()
+            .map_err(reqwest::Error::without_url)
+            .context("invalid Jira REST account")?,
+            Backend::Mcp { http, .. } => {
+                McpSession::initialize(http, None)?.call("atlassianUserInfo", json!({}))?
+            }
+        };
+        ensure!(
+            !account.account_id.is_empty(),
+            "Jira returned no account ID"
+        );
+        Ok(account.account_id)
+    }
+
+    fn search_issues(
+        &self,
+        project: &str,
+        query: IssueQuery,
+        on_page: &mut dyn FnMut(&[Issue]) -> bool,
+    ) -> Result<(IssueListing, Vec<Assignee>)> {
         let jql = issue_jql(project, query)?;
         match &self.0 {
-            Backend::Demo => Ok(IssueListing {
-                issues: demo_issues(project, query),
-                incomplete: false,
-            }),
+            Backend::Demo => {
+                let issues = demo_issues(project, query);
+                let assignees = issues
+                    .iter()
+                    .map(|issue| match issue.mine {
+                        Some(true) => Assignee::Account(DEMO_ACCOUNT.into()),
+                        _ => Assignee::Nobody,
+                    })
+                    .collect();
+                Ok((
+                    IssueListing {
+                        issues,
+                        incomplete: false,
+                    },
+                    assignees,
+                ))
+            }
             Backend::Rest(http) => {
                 let url = http.rest_url("search/jql");
-                collect_issues(&jql, |args| {
+                collect_issues(&jql, on_page, |args| {
                     send(
                         http.request_until(Method::POST, url.clone(), None)?
                             .header(ACCEPT, "application/json")
@@ -348,7 +444,7 @@ impl Jira {
                 // Servers without the argument reject it, so retry with the default view.
                 let view = is_mcp_v2(&http.url).then_some("evidence");
                 let mut search = |view: Option<&str>| {
-                    collect_issues(&jql, |mut args| {
+                    collect_issues(&jql, &mut *on_page, |mut args| {
                         args["cloudId"] = json!(cloud_id);
                         if let Some(view) = view {
                             args["view"] = json!(view);
@@ -464,14 +560,17 @@ fn demo_issues(project: &str, query: IssueQuery) -> Vec<Issue> {
             && (!query.mine || *mine)
             && (query.status == IssueStatus::All || query.status == *status)
     })
-    .map(|(_, key, summary, status, _, parent, issue_type)| Issue {
-        key: key.into(),
-        summary: summary.into(),
-        status: status.label().into(),
-        parent: parent.map(str::to_owned),
-        issue_type: Some(issue_type.into()),
-        category: Some(status),
-    })
+    .map(
+        |(_, key, summary, status, mine, parent, issue_type)| Issue {
+            key: key.into(),
+            summary: summary.into(),
+            status: status.label().into(),
+            parent: parent.map(str::to_owned),
+            issue_type: Some(issue_type.into()),
+            category: Some(status),
+            mine: Some(mine),
+        },
+    )
     .collect()
 }
 
@@ -737,6 +836,22 @@ struct IssueFields {
     parent: Option<JiraIssueParent>,
     #[serde(rename = "issuetype")]
     issue_type: Option<JiraIssueType>,
+    /// Missing (`None`) is not the same as unassigned (`Some(None)`).
+    #[serde(default, deserialize_with = "present")]
+    assignee: Option<Option<JiraAssignee>>,
+}
+
+#[derive(Deserialize)]
+struct JiraAssignee {
+    #[serde(rename = "accountId")]
+    account_id: Option<String>,
+}
+
+/// Deserializes a field that is present, including as null, to `Some`.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -772,24 +887,45 @@ impl JiraIssueStatus {
     }
 }
 
+/// Who an issue is assigned to, as far as the search said.
+enum Assignee {
+    /// The response left the field out.
+    Unknown,
+    Nobody,
+    Account(String),
+}
+
+const DEMO_ACCOUNT: &str = "demo";
+
 fn collect_issues(
     jql: &str,
+    on_page: &mut dyn FnMut(&[Issue]) -> bool,
     mut fetch: impl FnMut(Value) -> Result<IssuePage>,
-) -> Result<IssueListing> {
+) -> Result<(IssueListing, Vec<Assignee>)> {
     let mut issues = Vec::new();
+    let mut assignees = Vec::new();
     let mut seen_tokens = HashSet::new();
     let mut args = json!({
-        "jql": jql, "fields": ["summary", "status", "parent", "issuetype"], "maxResults": ISSUE_PAGE_SIZE,
+        "jql": jql, "fields": ["summary", "status", "parent", "issuetype", "assignee"],
+        "maxResults": ISSUE_PAGE_SIZE,
     });
     loop {
         let page = fetch(args.clone())?;
-        issues.extend(page.issues.into_iter().map(|issue| {
+        for issue in page.issues {
+            assignees.push(match issue.fields.assignee {
+                None => Assignee::Unknown,
+                Some(None) => Assignee::Nobody,
+                Some(Some(JiraAssignee {
+                    account_id: Some(id),
+                })) => Assignee::Account(id),
+                Some(Some(_)) => Assignee::Unknown,
+            });
             let category = issue
                 .fields
                 .status
                 .as_ref()
                 .and_then(JiraIssueStatus::category);
-            Issue {
+            issues.push(Issue {
                 key: issue.key,
                 summary: issue.fields.summary,
                 category,
@@ -802,13 +938,23 @@ fn collect_issues(
                     .fields
                     .issue_type
                     .and_then(|issue_type| issue_type.name),
-            }
-        }));
+                mine: None,
+            });
+        }
         if let Some(token) = page.next_page_token.filter(|token| !token.is_empty()) {
             ensure!(
                 seen_tokens.insert(token.clone()),
                 "Jira repeated an issue page token"
             );
+            if !on_page(&issues) {
+                return Ok((
+                    IssueListing {
+                        issues,
+                        incomplete: true,
+                    },
+                    assignees,
+                ));
+            }
             args["nextPageToken"] = json!(token);
         } else {
             let incomplete =
@@ -817,7 +963,7 @@ fn collect_issues(
                 !incomplete || !issues.is_empty(),
                 "Jira reported matches but returned no issues or next page token"
             );
-            return Ok(IssueListing { issues, incomplete });
+            return Ok((IssueListing { issues, incomplete }, assignees));
         }
     }
 }
@@ -1119,7 +1265,7 @@ mod tests {
                 filter,
                 ..IssueQuery::default()
             };
-            let listing = jira.issues("DEMO", query).unwrap();
+            let listing = jira.issues("DEMO", query, &mut |_| true).unwrap();
             let keys: Vec<_> = listing
                 .issues
                 .iter()
@@ -1129,7 +1275,7 @@ mod tests {
             assert!(!listing.incomplete);
         }
         assert!(
-            jira.issues("OTHER", IssueQuery::default())
+            jira.issues("OTHER", IssueQuery::default(), &mut |_| true)
                 .unwrap()
                 .issues
                 .is_empty()
@@ -1139,7 +1285,7 @@ mod tests {
     #[test]
     fn demo_exposes_a_complete_tree_without_changing_filters() -> Result<()> {
         let jira = Jira::new(JiraConfig::Demo)?;
-        let listing = jira.issues("DEMO", IssueQuery::default())?;
+        let listing = jira.issues("DEMO", IssueQuery::default(), &mut |_| true)?;
         let metadata: Vec<_> = listing
             .issues
             .iter()
@@ -1166,6 +1312,7 @@ mod tests {
                 filter: IssueFilter::FutureSprint,
                 ..IssueQuery::default()
             },
+            &mut |_| true,
         )?;
         assert_eq!(future.issues.len(), 1);
         assert_eq!(future.issues[0].parent.as_deref(), Some("DEMO-1"));
@@ -1180,28 +1327,38 @@ mod tests {
             mine: true,
             status: IssueStatus::Todo,
         };
-        assert!(jira.issues("DEMO", query).unwrap().issues.is_empty());
+        assert!(
+            jira.issues("DEMO", query, &mut |_| true)
+                .unwrap()
+                .issues
+                .is_empty()
+        );
         query.mine = false;
-        let issues = jira.issues("DEMO", query).unwrap().issues;
+        let issues = jira.issues("DEMO", query, &mut |_| true).unwrap().issues;
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].key, "DEMO-3");
         assert_eq!(issues[0].status, "To Do");
 
         query.mine = true;
         query.filter = IssueFilter::Backlog;
-        let issues = jira.issues("DEMO", query).unwrap().issues;
+        let issues = jira.issues("DEMO", query, &mut |_| true).unwrap().issues;
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].key, "DEMO-2");
         query.status = IssueStatus::Done;
-        assert!(jira.issues("DEMO", query).unwrap().issues.is_empty());
+        assert!(
+            jira.issues("DEMO", query, &mut |_| true)
+                .unwrap()
+                .issues
+                .is_empty()
+        );
 
         query.filter = IssueFilter::ActiveSprint;
-        let issues = jira.issues("DEMO", query).unwrap().issues;
+        let issues = jira.issues("DEMO", query, &mut |_| true).unwrap().issues;
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].key, "DEMO-4");
         assert_eq!(issues[0].status, "Done");
         query.status = IssueStatus::InProgress;
-        let issues = jira.issues("DEMO", query).unwrap().issues;
+        let issues = jira.issues("DEMO", query, &mut |_| true).unwrap().issues;
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].key, "DEMO-1");
         assert_eq!(issues[0].status, "In Progress");
@@ -1294,14 +1451,14 @@ mod tests {
     #[test]
     fn issues_follow_tokens_and_reject_missing_or_repeated_tokens() {
         let mut requests = Vec::new();
-        let issues = collect_issues("project = DEMO", |args| {
+        let issues = collect_issues("project = DEMO", &mut |_| true, |args| {
             requests.push(args);
             let number = requests.len();
             let mut page = json!({ "issues": [{"key": format!("DEMO-{number}"),
                 "fields": {"summary": "Example", "status": {"name": "To Do"}}}], "isLast": number == 2 });
             if number == 1 { page["nextPageToken"] = json!("cursor"); }
             Ok(serde_json::from_value(page)?)
-        }).unwrap();
+        }).unwrap().0;
         assert_eq!(issues.issues.len(), 2);
         assert!(!issues.incomplete);
         assert!(requests[0].get("nextPageToken").is_none());
@@ -1309,20 +1466,83 @@ mod tests {
         for request in &requests {
             assert_eq!(
                 request["fields"],
-                json!(["summary", "status", "parent", "issuetype"])
+                json!(["summary", "status", "parent", "issuetype", "assignee"])
             );
         }
         assert!(
-            collect_issues("", |_| Ok(serde_json::from_value(
+            collect_issues("", &mut |_| true, |_| Ok(serde_json::from_value(
                 json!({"issues": [], "isLast": false})
             )?))
             .is_err()
         );
         assert!(
-            collect_issues("", |_| Ok(serde_json::from_value(
+            collect_issues("", &mut |_| true, |_| Ok(serde_json::from_value(
                 json!({"issues": [], "nextPageToken": "repeat"})
             )?))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn issue_pages_show_progress_and_stop_when_asked() {
+        let page = |number: usize, last: bool| {
+            let mut page = json!({ "issues": [{"key": format!("DEMO-{number}"),
+                "fields": {"summary": "Example", "assignee": if number == 1 {
+                    json!({"accountId": "me"}) } else { json!(null) }}}], "isLast": last });
+            if !last {
+                page["nextPageToken"] = json!(format!("cursor-{number}"));
+            }
+            serde_json::from_value(page).unwrap()
+        };
+        let mut seen = Vec::new();
+        let mut fetched = 0;
+        let (listing, assignees) = collect_issues(
+            "",
+            &mut |issues| {
+                seen.push(issues.len());
+                false
+            },
+            |_| {
+                fetched += 1;
+                Ok(page(fetched, false))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (fetched, seen),
+            (1, vec![1]),
+            "stopped after the first page"
+        );
+        assert!(listing.incomplete);
+        assert!(matches!(&assignees[..], [Assignee::Account(id)] if id == "me"));
+
+        let mut fetched = 0;
+        let (listing, assignees) = collect_issues("", &mut |_| true, |_| {
+            fetched += 1;
+            Ok(page(fetched, fetched == 3))
+        })
+        .unwrap();
+        assert_eq!(listing.issues.len(), 3);
+        assert!(!listing.incomplete);
+        assert!(matches!(assignees[1], Assignee::Nobody));
+    }
+
+    #[test]
+    fn demo_issues_say_which_are_yours() {
+        let jira = Jira::new(JiraConfig::Demo).unwrap();
+        let issues = jira
+            .issues("DEMO", IssueQuery::default(), &mut |_| true)
+            .unwrap()
+            .issues;
+        let mine: Vec<_> = issues.iter().map(|i| (i.key.as_str(), i.mine)).collect();
+        assert_eq!(
+            mine,
+            [
+                ("DEMO-1", Some(true)),
+                ("DEMO-2", Some(true)),
+                ("DEMO-3", Some(false)),
+                ("DEMO-4", Some(true)),
+            ]
         );
     }
 
@@ -1346,7 +1566,7 @@ mod tests {
 
         for page in [rest, legacy.into(), v2.into(), v2_connection.into()] {
             let mut page = Some(page);
-            let listing = collect_issues("", |_| Ok(page.take().unwrap()))?;
+            let listing = collect_issues("", &mut |_| true, |_| Ok(page.take().unwrap()))?.0;
             let metadata: Vec<_> = listing
                 .issues
                 .iter()
@@ -1524,7 +1744,7 @@ mod tests {
                         );
                         assert_eq!(
                             body["params"]["arguments"]["fields"],
-                            json!(["summary", "status", "parent", "issuetype"])
+                            json!(["summary", "status", "parent", "issuetype", "assignee"])
                         );
                         assert_eq!(body["params"]["arguments"]["view"], "evidence");
                         let data = json!({"data": {"issues": {
@@ -1610,21 +1830,24 @@ mod tests {
             }
             Ok(())
         });
-        let mut jira = Jira(Backend::Mcp {
-            http: Http::new(
-                &url,
-                "UNUSED_WORKGENTS_TEST_TOKEN",
-                (v2 && !oauth).then(|| "u@example.test".into()),
-                Some(Zeroizing::new("mock-token".into())),
-                true,
-            )?,
-            cloud_id: if oauth {
-                String::new()
-            } else {
-                "test-cloud".into()
+        let mut jira = Jira(
+            Backend::Mcp {
+                http: Http::new(
+                    &url,
+                    "UNUSED_WORKGENTS_TEST_TOKEN",
+                    (v2 && !oauth).then(|| "u@example.test".into()),
+                    Some(Zeroizing::new("mock-token".into())),
+                    true,
+                )?,
+                cloud_id: if oauth {
+                    String::new()
+                } else {
+                    "test-cloud".into()
+                },
+                oauth,
             },
-            oauth,
-        });
+            OnceLock::new(),
+        );
         let projects = if oauth {
             jira.connect_projects()?
         } else {
@@ -1632,7 +1855,9 @@ mod tests {
         };
         assert_eq!(jira.oauth_cloud_id(), oauth.then_some("test-cloud"));
         if oauth {
-            let listing = jira.issues("APP", IssueQuery::default())?;
+            // Skip the account lookup, which would race the scripted requests.
+            let _ = jira.1.set(None);
+            let listing = jira.issues("APP", IssueQuery::default(), &mut |_| true)?;
             assert_eq!(listing.issues[0].key, "APP-1");
             assert_eq!(listing.issues[0].parent.as_deref(), Some("APP-2"));
             assert_eq!(listing.issues[0].issue_type.as_deref(), Some("Task"));
@@ -1722,7 +1947,7 @@ mod tests {
     fn mcp_connection_follows_cursor_and_retains_partial_results() {
         for truncated in [false, true] {
             let mut calls = 0;
-            let listing = collect_issues("", |args| {
+            let (listing, _) = collect_issues("", &mut |_| true, |args: Value| {
                 calls += 1;
                 if calls == 1 {
                     assert!(args.get("nextPageToken").is_none());

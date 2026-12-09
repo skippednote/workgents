@@ -23,7 +23,7 @@ use crate::{
         save_source, ticket_branch, ticket_description, ticket_label, ticket_slug,
         valid_project_key, valid_ticket_key,
     },
-    github::{self, GitHub},
+    fetch::{self, Fetch},
     jira::{IssueListing, IssueQuery, Jira, JiraConfig, Project},
     mcp_oauth, oauth_store,
     rex::{Rex, Session, Window},
@@ -93,14 +93,18 @@ pub enum Reply {
     JiraConnection(Result<JiraConnection, String>),
     JiraRestored(Result<Option<JiraConnection>, String>),
     JiraForgotten(Result<(), String>),
+    /// `more`: a page so far; the full list follows.
     Projects {
         source: Source,
         result: Result<Vec<Project>, String>,
+        more: bool,
     },
+    /// `more`: the issues so far; the full list follows.
     Issues {
         project: String,
         query: IssueQuery,
         result: Result<IssueListing, String>,
+        more: bool,
     },
     ProjectMapping {
         project: String,
@@ -281,7 +285,10 @@ pub struct Engine {
     pub jira_config: JiraConfig,
     pub ui: crate::theme::UiConfig,
     pub config_dir: PathBuf,
+    /// Run history and the saved project and issue lists.
+    pub state_dir: PathBuf,
     config_path: PathBuf,
+    fetch: Arc<Fetch>,
     tx: Sender<Action>,
     rx: Receiver<Reply>,
 }
@@ -305,6 +312,8 @@ impl Engine {
         let mappings = config.projects.clone();
         let onboarded_projects = config.project_shortlist();
         let worker_config_path = config_path.clone();
+        let fetch = Fetch::new(replies.clone(), &config);
+        let worker_fetch = Arc::clone(&fetch);
         std::thread::Builder::new()
             .name("workgents-io".into())
             .spawn(move || {
@@ -319,7 +328,7 @@ impl Engine {
                     agents_seeded: false,
                     git: BTreeMap::new(),
                     git_due: Instant::now(),
-                    github: None,
+                    fetch: worker_fetch,
                 };
                 worker.run(actions);
             })?;
@@ -330,7 +339,9 @@ impl Engine {
             jira_config,
             ui,
             config_dir,
+            state_dir,
             config_path,
+            fetch,
             tx,
             rx,
         })
@@ -350,9 +361,16 @@ impl Engine {
     }
 
     pub fn send(&self, action: Action) -> Result<()> {
-        self.tx
-            .send(action)
-            .map_err(|_| anyhow!("Workgents worker disconnected"))
+        match action {
+            // Loads skip the worker queue, which also runs Rex and Git polling.
+            Action::Projects(source) => self.fetch.projects(source),
+            Action::Issues { project, query } => self.fetch.issues(project, query),
+            action => self
+                .tx
+                .send(action)
+                .map_err(|_| anyhow!("Workgents worker disconnected"))?,
+        }
+        Ok(())
     }
 
     pub fn begin_browser_sign_in(&self, cloud_id: String) -> Result<Arc<AtomicBool>> {
@@ -467,17 +485,16 @@ struct Worker {
     git: BTreeMap<u64, GitProgress>,
     git_due: Instant,
     /// Created on first use, so the token is read only when GitHub is on.
-    github: Option<GitHub>,
+    fetch: Arc<Fetch>,
 }
 
 impl Worker {
     fn run(&mut self, actions: Receiver<Action>) {
         self.refresh();
         let mut next_poll = Instant::now() + POLL;
-        let mut jira = None;
         loop {
             match actions.recv_timeout(next_poll.saturating_duration_since(Instant::now())) {
-                Ok(action) => self.handle(action, &mut jira),
+                Ok(action) => self.handle(action),
                 Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -510,30 +527,8 @@ impl Worker {
         }
     }
 
-    fn github(&mut self) -> Result<&GitHub> {
-        if self.github.is_none() {
-            self.github = Some(GitHub::new(&self.config.github)?);
-        }
-        Ok(self.github.as_ref().unwrap())
-    }
-
-    /// GitHub repositories, including onboarded or mapped ones the listing missed.
-    fn github_projects(&mut self) -> Result<Vec<Project>> {
-        let known: Vec<String> = self
-            .config
-            .project_shortlist()
-            .into_iter()
-            .chain(self.config.projects.keys().cloned())
-            .collect();
-        let client = self.github()?;
-        client
-            .projects(known.iter().map(String::as_str))
-            .with_context(|| format!("GitHub (token from {})", client.source))
-    }
-
     fn switch_jira(
         &mut self,
-        jira: &mut Option<Jira>,
         config: JiraConfig,
         token: Option<Zeroizing<String>>,
     ) -> Result<JiraConnection> {
@@ -548,7 +543,7 @@ impl Worker {
         let mut client = Jira::with_token(config.clone(), token)?;
         let projects = client.connect_projects()?;
         save_jira(&self.config_path, &config).context("Could not save Jira settings")?;
-        *jira = Some(client);
+        self.fetch.set_jira(config.clone(), Some(client));
         self.config.jira = config.clone();
         Ok(JiraConnection {
             config,
@@ -566,7 +561,6 @@ impl Worker {
 
     fn finish_browser_sign_in(
         &mut self,
-        jira: &mut Option<Jira>,
         config: JiraConfig,
         authorization: mcp_oauth::Authorization,
         cancelled: &AtomicBool,
@@ -615,7 +609,7 @@ impl Worker {
                 format!("Signed in, but could not remember the login: {error}"),
             ),
         };
-        *jira = Some(client);
+        self.fetch.set_jira(config.clone(), Some(client));
         self.config.jira = config.clone();
         Ok(JiraConnection {
             config,
@@ -633,6 +627,7 @@ impl Worker {
         self.config
             .projects
             .insert(project.to_owned(), mapping.clone());
+        self.fetch.set_known(fetch::known_keys(&self.config));
         Ok(mapping)
     }
 
@@ -703,7 +698,7 @@ impl Worker {
         self.rex.close_session(session)
     }
 
-    fn handle(&mut self, action: Action, jira: &mut Option<Jira>) {
+    fn handle(&mut self, action: Action) {
         match action {
             Action::SetOnboarded { project, onboarded } => {
                 let result = (|| -> Result<_> {
@@ -716,6 +711,7 @@ impl Worker {
                     }
                     save_project_shortlist(&self.config_path, &projects)?;
                     self.config.onboarded_projects = Some(projects.clone());
+                    self.fetch.set_known(fetch::known_keys(&self.config));
                     Ok(projects)
                 })()
                 .map_err(|e| format!("{e:#}"));
@@ -737,7 +733,7 @@ impl Worker {
             }
             Action::ConnectJira { config, token } => {
                 let result = self
-                    .switch_jira(jira, config, token)
+                    .switch_jira(config, token)
                     .map_err(|e| format!("{e:#}"));
                 self.remember_jira_tab(&result);
                 self.reply(Reply::JiraConnection(result));
@@ -748,7 +744,7 @@ impl Worker {
                 cancelled,
             } => {
                 let result = result.and_then(|authorization| {
-                    self.finish_browser_sign_in(jira, config, authorization, &cancelled)
+                    self.finish_browser_sign_in(config, authorization, &cancelled)
                         .map_err(|error| format!("{error:#}"))
                 });
                 self.remember_jira_tab(&result);
@@ -757,13 +753,13 @@ impl Worker {
             Action::RestoreJira(result) => {
                 self.reply(Reply::JiraRestored(result.map(|restored| {
                     restored.map(|(client, connection)| {
-                        *jira = Some(client);
+                        self.fetch.set_jira(connection.config.clone(), Some(client));
                         connection
                     })
                 })))
             }
             Action::ForgetJira => {
-                *jira = None;
+                self.fetch.set_jira(self.config.jira.clone(), None);
                 let result = (|| -> Result<()> {
                     let profile = oauth_profile(&self.config_path, &self.config.jira)
                         .context("No Keychain sign-in is configured for this site")?;
@@ -775,33 +771,15 @@ impl Worker {
                 .map_err(|error| format!("{error:#}"));
                 self.reply(Reply::JiraForgotten(result));
             }
-            Action::Projects(source) => {
-                let result = match source {
-                    Source::Jira => jira_call(jira, &self.config, Jira::projects),
-                    Source::GitHub => self.github_projects(),
-                }
-                .map_err(|e| format!("{e:#}"));
-                self.reply(Reply::Projects { source, result });
-            }
+            // `Engine::send` hands loads to `Fetch`; these arms only cover a direct send.
+            Action::Projects(source) => self.fetch.projects(source),
+            Action::Issues { project, query } => self.fetch.issues(project, query),
             Action::SaveSource(source) => match save_source(&self.config_path, source) {
                 Ok(()) => self.config.ui.source = source,
                 Err(error) => {
                     self.notice(Err(error.context("Could not remember the Projects tab")))
                 }
             },
-            Action::Issues { project, query } => {
-                let result = if github::valid_repo(&project) {
-                    self.github().and_then(|g| g.issues(&project, query))
-                } else {
-                    jira_call(jira, &self.config, |j| j.issues(&project, query))
-                }
-                .map_err(|e| format!("{e:#}"));
-                self.reply(Reply::Issues {
-                    project,
-                    query,
-                    result,
-                });
-            }
             Action::Windows(session) => {
                 let result = self.tracked_windows(&session).map_err(|e| format!("{e:#}"));
                 self.reply(Reply::Windows { session, result });
@@ -1504,17 +1482,6 @@ impl OAuthProfileGuard {
             Ok(false)
         }
     }
-}
-
-fn jira_call<T>(
-    slot: &mut Option<Jira>,
-    cfg: &Config,
-    f: impl FnOnce(&Jira) -> Result<T>,
-) -> Result<T> {
-    if slot.is_none() {
-        *slot = Some(Jira::new(cfg.jira.clone())?);
-    }
-    f(slot.as_ref().unwrap())
 }
 
 fn recover_window(rex: &Rex, run: &mut Run) -> bool {

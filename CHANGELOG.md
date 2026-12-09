@@ -6,6 +6,11 @@ Add entries under **Unreleased** as changes land. `cargo release` turns that sec
 
 ## [Unreleased]
 
+### Changed
+
+- **Faster issue lists.** Issues and GitHub repositories appear a page at a time instead of after the last page, and loads no longer wait behind Rex and Git polling. Moving to another project or filter stops the old load. `w` (Mine) and `c` (status) narrow a complete list at once instead of searching again.
+- The last project and issue lists are saved in `cache.json` in the state directory and shown at once on the next launch while fresh ones load.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

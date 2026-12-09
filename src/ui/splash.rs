@@ -20,7 +20,9 @@ impl App {
             return false;
         };
         let area = frame.area();
-        let settled = !self.restoring() && !self.projects_loading && self.snapshot.is_some();
+        // Saved lists are worth showing at once; fresh ones replace them as they load.
+        let settled = self.snapshot.is_some()
+            && (!self.projects.is_empty() || (!self.restoring() && !self.projects_loading));
         let elapsed = started.elapsed();
         if area.width < 44
             || area.height < 14
@@ -228,6 +230,23 @@ mod tests {
             name: "r".into(),
         }];
         assert!(screen(&mut app, 80, 24).contains("✓ GitHub 1 repository"));
+    }
+
+    #[test]
+    fn saved_projects_end_the_splash_while_fresh_ones_load() {
+        let mut app = App {
+            splash: Some(Instant::now() - MIN_SPLASH),
+            jira_restoring: true,
+            projects_loading: true,
+            projects: vec![crate::jira::Project {
+                key: "APP".into(),
+                name: "App".into(),
+            }],
+            snapshot: Some(Snapshot::default()),
+            ..App::default()
+        };
+        assert!(screen(&mut app, 80, 24).contains("1 Projects"));
+        assert!(app.splash.is_none());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 mod config;
 mod engine;
+mod fetch;
 mod github;
 mod jira;
 mod jira_setup;
@@ -27,7 +28,7 @@ workgents — issue → Git worktree → Rex agent
 Usage: workgents [--config FILE] [--state-dir DIR] [--init | --paths]
 
   --config FILE    Read a specific TOML config (must exist unless using --init)
-  --state-dir DIR  Store run history in this directory
+  --state-dir DIR  Store run history and saved lists in this directory
   --init          Create an example config without overwriting an existing file
   --paths         Print the effective config and state paths
   -h, --help      Show this help
@@ -84,9 +85,10 @@ fn main() -> Result<()> {
         .context("cannot determine state directory; supply --state-dir")?;
     if paths {
         println!(
-            "config: {}\nstate:  {}",
+            "config: {}\nstate:  {}\ncache:  {}",
             config.display(),
-            state.join("runs.json").display()
+            state.join("runs.json").display(),
+            state.join("cache.json").display()
         );
         return Ok(());
     }
