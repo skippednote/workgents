@@ -1,5 +1,6 @@
 mod config;
 mod engine;
+mod github;
 mod jira;
 mod jira_setup;
 mod mcp_oauth;
@@ -21,7 +22,7 @@ use directories::ProjectDirs;
 use engine::Engine;
 
 const HELP: &str = "\
-workgents — Jira → Git worktree → Rex agent
+workgents — Jira or GitHub issue → Git worktree → Rex agent
 
 Usage: workgents [--config FILE] [--state-dir DIR] [--init | --paths]
 
@@ -32,7 +33,7 @@ Usage: workgents [--config FILE] [--state-dir DIR] [--init | --paths]
   -h, --help      Show this help
   -V, --version   Show the version
 
-With no config, Workgents opens in offline demo mode. Press s for Jira setup.";
+With no config, Workgents opens in offline demo mode. Press s for Jira setup, or g on Projects for GitHub.";
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);

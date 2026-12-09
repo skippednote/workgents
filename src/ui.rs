@@ -39,8 +39,9 @@ use ratatui::{
 };
 
 use crate::{
-    config::ProjectConfig,
+    config::{ProjectConfig, Source, ticket_label},
     engine::{Action, Engine, JiraConnection, Reply, RunState, Snapshot},
+    github,
     jira::{
         DEFAULT_TOKEN_ENVS, Issue, IssueFilter, IssueListing, IssueQuery, IssueStatus, JiraConfig,
         Project, valid_token_env,
@@ -188,6 +189,14 @@ struct CachedIssues {
     incomplete: bool,
 }
 
+/// An issue key for a list inside its project: `#42` for GitHub, Jira keys unchanged.
+fn short_key(key: &str) -> &str {
+    match key.rfind('#') {
+        Some(at) if github::split_ticket(key).is_some() => &key[at..],
+        _ => key,
+    }
+}
+
 struct App {
     /// The last row clicked, for double-click detection.
     last_click: Option<(Instant, ListId, usize)>,
@@ -200,6 +209,10 @@ struct App {
     notice: Option<(bool, String)>,
     pending_actions: usize,
     jira_config: JiraConfig,
+    /// The Projects tab (`g`): Jira projects or GitHub repositories.
+    source: Source,
+    /// The other tab's last project list, shown at once when switching back.
+    other_projects: Vec<Project>,
     protected_token_envs: BTreeSet<String>,
     jira_setup: Option<Setup>,
     setup_editable: bool,
@@ -263,6 +276,8 @@ impl Default for App {
             notice: None,
             pending_actions: 0,
             jira_config: JiraConfig::Demo,
+            source: Source::Jira,
+            other_projects: Vec::new(),
             protected_token_envs: DEFAULT_TOKEN_ENVS.into_iter().map(str::to_owned).collect(),
             jira_setup: None,
             setup_editable: false,
@@ -319,6 +334,7 @@ pub fn run(mut engine: Engine) -> anyhow::Result<()> {
     let (_screen, mut terminal) = Screen::open(engine.ui.mouse)?;
     let mut app = App {
         jira_config: engine.jira_config.clone(),
+        source: engine.ui.source,
         mappings: std::mem::take(&mut engine.mappings),
         shortlist: std::mem::take(&mut engine.onboarded_projects),
         splash: Some(Instant::now()),
@@ -652,15 +668,40 @@ impl App {
         engine.agents.get(self.agent).map(String::as_str)
     }
 
+    /// A Jira sign-in is being restored and the Jira tab is open.
+    fn restoring(&self) -> bool {
+        self.source == Source::Jira && self.jira_restoring
+    }
+
+    /// The header's connection label: the Jira mode, or GitHub.
+    fn source_label(&self) -> String {
+        match self.source {
+            Source::Jira => self.jira_config.label().into(),
+            Source::GitHub => "GITHUB".into(),
+        }
+    }
+
     fn can_forget_oauth(&self) -> bool {
         crate::oauth_store::available()
             && matches!(&self.jira_config, JiraConfig::McpOAuth { cloud_id } if !cloud_id.is_empty())
     }
 
     fn load_projects(&mut self, engine: &Engine) {
-        if !self.projects_loading && !self.jira_restoring {
-            self.projects_loading = self.send(engine, Action::Projects);
+        let restoring = self.source == Source::Jira && self.jira_restoring;
+        if !self.projects_loading && !restoring {
+            self.projects_loading = self.send(engine, Action::Projects(self.source));
         }
+    }
+
+    /// Switch the Projects tab: the other source's last list at once, then a fresh one.
+    fn toggle_source(&mut self, engine: &Engine) {
+        self.source = self.source.other();
+        let cached = std::mem::take(&mut self.other_projects);
+        self.other_projects = std::mem::take(&mut self.projects);
+        self.set_projects(cached);
+        self.notice = None;
+        self.load_projects(engine);
+        self.send(engine, Action::SaveSource(self.source));
     }
 
     fn load_issues(&mut self, engine: &Engine) {
@@ -777,7 +818,7 @@ impl App {
         self.windows_due = Instant::now() + SELECTION_DELAY;
     }
 
-    fn set_jira_projects(&mut self, projects: Vec<Project>) {
+    fn set_projects(&mut self, projects: Vec<Project>) {
         self.issue_pane = false;
         self.search = None;
         self.project_list = SearchList::default();
@@ -794,7 +835,11 @@ impl App {
 
     fn apply_jira_connection(&mut self, connection: JiraConnection) {
         self.jira_config = connection.config;
-        self.set_jira_projects(connection.projects);
+        if self.source == Source::Jira {
+            self.set_projects(connection.projects);
+        } else {
+            self.other_projects = connection.projects;
+        }
         self.notice = Some(connection.notice);
     }
 
@@ -805,6 +850,11 @@ impl App {
                 drop(self.jira_browser.take());
                 match result {
                     Ok(connection) => {
+                        // Setup saved the Jira tab as current; show it.
+                        if self.source != Source::Jira {
+                            self.source = Source::Jira;
+                            self.other_projects = std::mem::take(&mut self.projects);
+                        }
                         self.jira_setup = None;
                         self.jira_setup_error = None;
                         self.page = Page::Projects;
@@ -829,7 +879,11 @@ impl App {
                 self.jira_connecting = false;
                 self.jira_setup = None;
                 self.jira_setup_error = None;
-                self.set_jira_projects(Vec::new());
+                if self.source == Source::Jira {
+                    self.set_projects(Vec::new());
+                } else {
+                    self.other_projects.clear();
+                }
                 self.notice = Some(match result {
                     Ok(()) => (
                         false,
@@ -843,7 +897,13 @@ impl App {
                     ),
                 });
             }
-            Reply::Projects(result) => {
+            Reply::Projects { source, result } if source != self.source => {
+                // A load for the tab you just left: keep it for switching back.
+                if let Ok(projects) = result {
+                    self.other_projects = projects;
+                }
+            }
+            Reply::Projects { source, result } => {
                 self.projects_loading = false;
                 match result {
                     Ok(projects) => {
@@ -862,7 +922,9 @@ impl App {
                             self.reset_issues();
                         }
                     }
-                    Err(error) => self.notice = Some((true, format!("Projects: {error}"))),
+                    Err(error) => {
+                        self.notice = Some((true, format!("{}: {error}", source.label())))
+                    }
                 }
             }
             Reply::Issues {
@@ -1249,12 +1311,13 @@ impl App {
             KeyCode::Right => self.issue_pane = true,
             KeyCode::Char('/') => self.start_search(),
             KeyCode::Char('b') => self.toggle_project_scope(),
+            KeyCode::Char('g') => self.toggle_source(engine),
             KeyCode::Char('o') if !self.issue_pane => {
                 if self.onboarding_pending {
                     return self.warn("Wait for the project list change to save.");
                 }
                 let Some(project) = self.project().map(|p| p.key.clone()) else {
-                    return self.warn("Press b to browse Jira projects and select one first.");
+                    return self.warn("Press b to browse projects and select one first.");
                 };
                 let onboarded = !self.shortlist.contains(&project);
                 self.onboarding_pending =
@@ -1293,6 +1356,9 @@ impl App {
                 ) {
                     self.reset_issues();
                 }
+            }
+            KeyCode::Char('f') if self.project().is_some_and(|p| github::valid_repo(&p.key)) => {
+                self.warn("GitHub repositories have no sprints; use c for open or closed.")
             }
             KeyCode::Char('f') => {
                 let filters = IssueFilter::ALL;
@@ -1930,6 +1996,11 @@ fn clean(text: &str) -> String {
 }
 
 fn panel(title: &str, focused: bool) -> Block<'_> {
+    panel_titled(Line::from(title), focused)
+}
+
+/// A panel whose title has its own spans; unstyled spans take the title style.
+fn panel_titled(title: Line<'_>, focused: bool) -> Block<'_> {
     let t = theme();
     let (border, kind, style) = if focused {
         (t.border_focus, t.border_type_focus, t.title_focus)
@@ -1939,7 +2010,7 @@ fn panel(title: &str, focused: bool) -> Block<'_> {
     Block::bordered()
         .border_type(kind)
         .border_style(border)
-        .title(Span::styled(title, style))
+        .title(title.style(style))
 }
 
 use crate::theme::dialog_block as dialog;
@@ -2154,6 +2225,36 @@ mod tests {
     use crate::jira::IssueListing;
     use ratatui::backend::TestBackend;
 
+    fn jira_projects(result: Result<Vec<Project>, String>) -> Reply {
+        Reply::Projects {
+            source: Source::Jira,
+            result,
+        }
+    }
+
+    #[test]
+    fn source_tabs_keep_each_list() {
+        let (engine, _dir) = Engine::for_tests();
+        let mut app = App::default();
+        let project = |key: &str| Project {
+            key: key.into(),
+            name: key.into(),
+        };
+        app.receive(jira_projects(Ok(vec![project("APP")])));
+        // A list for the hidden tab waits there instead of replacing this one.
+        app.receive(Reply::Projects {
+            source: Source::GitHub,
+            result: Ok(vec![project("o/r")]),
+        });
+        assert_eq!(app.projects[0].key, "APP");
+        app.toggle_source(&engine);
+        assert_eq!(app.source, Source::GitHub);
+        assert_eq!(app.projects[0].key, "o/r");
+        assert!(app.projects_loading, "a fresh GitHub list is requested");
+        app.toggle_source(&engine);
+        assert_eq!(app.projects[0].key, "APP");
+    }
+
     #[test]
     fn oauth_restore_does_not_open_setup_or_switch_the_current_page() {
         let mut app = App {
@@ -2210,7 +2311,7 @@ mod tests {
             shortlist: BTreeSet::from(["ARCADE".into()]),
             ..App::default()
         };
-        app.receive(Reply::Projects(Ok(vec![Project {
+        app.receive(jira_projects(Ok(vec![Project {
             key: "ARCADE".into(),
             name: "Arcade".into(),
         }])));
@@ -2253,7 +2354,7 @@ mod tests {
             browse_projects: true,
             ..App::default()
         };
-        app.receive(Reply::Projects(Ok(["APP", "WEB"]
+        app.receive(jira_projects(Ok(["APP", "WEB"]
             .into_iter()
             .map(|key| Project {
                 key: key.into(),
@@ -2294,7 +2395,7 @@ mod tests {
         assert!(app.issues_due.is_some());
         assert!(!Arc::ptr_eq(&cached, &app.issues)); // The late result updated APP's cache.
         let projects = std::mem::take(&mut app.projects);
-        app.set_jira_projects(projects);
+        app.set_projects(projects);
         assert!(app.issues.is_empty()); // Never reuse results across Jira connections.
     }
 
@@ -2318,7 +2419,7 @@ mod tests {
                 base: "HEAD".into(),
             },
         );
-        app.receive(Reply::Projects(Ok(vec![
+        app.receive(jira_projects(Ok(vec![
             Project {
                 key: "APP".into(),
                 name: "Apps".into(),
@@ -2359,7 +2460,7 @@ mod tests {
             shortlist: BTreeSet::from(["APP".into(), "WEB".into()]),
             ..App::default()
         };
-        app.receive(Reply::Projects(Ok(vec![
+        app.receive(jira_projects(Ok(vec![
             Project {
                 key: "APP".into(),
                 name: "Applications".into(),
@@ -2399,7 +2500,7 @@ mod tests {
             shortlist: BTreeSet::from(["APP".into()]),
             ..App::default()
         };
-        app.receive(Reply::Projects(Ok(vec![Project {
+        app.receive(jira_projects(Ok(vec![Project {
             key: "APP".into(),
             name: "App".into(),
         }])));
@@ -2448,6 +2549,38 @@ mod tests {
     }
 
     #[test]
+    fn header_and_footer_follow_the_projects_tab() -> io::Result<()> {
+        let mut app = App::default();
+        let mut terminal = Terminal::new(TestBackend::new(144, 30))?;
+        let mut header = |app: &mut App| -> io::Result<(String, String)> {
+            terminal.draw(|frame| app.draw_dashboard(frame, Some("Pi")))?;
+            let buffer = terminal.backend().buffer();
+            let row = |y: u16| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            };
+            Ok((row(0), row(buffer.area.height - 1)))
+        };
+        let (top, bottom) = header(&mut app)?;
+        assert!(top.contains("s Setup") && top.contains("DEMO"), "{top}");
+        assert!(
+            bottom.contains("s Jira setup") && bottom.contains("g GitHub"),
+            "{bottom}"
+        );
+
+        app.source = Source::GitHub;
+        let (top, bottom) = header(&mut app)?;
+        assert!(top.contains("g Jira") && top.contains("GITHUB"), "{top}");
+        assert!(!top.contains("Setup"), "{top}");
+        assert!(
+            bottom.contains("g Jira") && !bottom.contains("setup"),
+            "{bottom}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn help_and_jira_setup_leave_the_dashboard_visible() -> io::Result<()> {
         let mut app = App {
             show_info: true,
@@ -2480,7 +2613,7 @@ mod tests {
         let setup = screen(&terminal);
         assert!(setup.contains("Jira connection"));
         assert!(setup.contains("Enter opens browser"));
-        assert!(setup.contains("Onboarded"));
+        assert!(setup.contains("Jira │ GitHub"));
         assert!(app.setup_editable);
         Ok(())
     }

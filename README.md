@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  A terminal dashboard that turns Jira issues into coding-agent sessions,<br>
+  A terminal dashboard that turns Jira and GitHub issues into coding-agent sessions,<br>
   each in its own Git worktree and <a href="https://www.superlogical.com/rex/">Rex</a> tab.
 </p>
 
@@ -17,9 +17,10 @@
   <img src="assets/screenshot-issues.svg" alt="The issue tree: epics, stories and sub-tasks with type and status columns" width="900">
 </p>
 
-Pick issues from a Jira project, press `l`, and Workgents creates a worktree on branch `workgents/<ticket>`, opens a Rex tab for it and starts your agent (Claude, Codex, Pi or your own preset). Each project gets a Rex session named after its Jira key (e.g. `APP`); each issue gets a tab (e.g. `APP-42`).
+Pick issues from a Jira project or GitHub repository, press `l`, and Workgents creates a worktree on branch `workgents/<ticket>`, opens a Rex tab for it and starts your agent (Claude, Codex, Pi or your own preset). Each project gets a Rex session named after its key (e.g. `APP` or `owner/repo`); each issue gets a tab (e.g. `APP-42` or `repo#42`).
 
-- **Issue tree.** Epics, stories and sub-tasks nest under their parents, with type and status colours. Filter by sprint, owner, status category, issue type or text.
+- **Issue tree.** Epics, stories and sub-tasks (or GitHub sub-issues) nest under their parents, with type and status colours. Filter by sprint, owner, status category, issue type or text.
+- **Jira and GitHub.** The Projects panel has a Jira tab and a GitHub tab; press `g` to switch. GitHub uses the `gh` login you already have.
 - **Sessions.** Run history shows outcomes, timings and each run's worktree. You can retry a run or clean up its worktree when you're done.
 - **Rex.** Focus or close the sessions and tabs Workgents opened.
 - **Comfortable to drive.** Every action has a key and every key hint is clickable. Themes include Solarized, Gruvbox, Nord, Dracula, Catppuccin, Tokyo Night and Rosé Pine.
@@ -102,6 +103,37 @@ The TUI defaults to v2. If you already saved Atlassian's v1 endpoint, press `s` 
 
 Enter your personal API token in the TUI or export `ATLASSIAN_MCP_TOKEN` before starting Workgents. **MCP bearer** (omit `email` in TOML) accepts a provisioned v2 bearer credential, such as a service-account key. For API-token auth, your organization must [enable that auth method](https://support.atlassian.com/atlassian-ai-gateway/docs/configure-authentication-via-api-token/) and allow Jira read and search operations. V1 OAuth access tokens don't carry over to v2. Workgents does not reuse another app's MCP login or refresh tokens. For offline sample issues, use `mode = "demo"`.
 
+## GitHub Issues
+
+The Projects panel has two tabs, **Jira** and **GitHub**. Press `g` or click a tab to switch; each tab keeps its own list, and Workgents opens on the tab you used last (`[ui] source = "jira"` or `"github"`). GitHub is contacted only once you open its tab. Repositories you own, collaborate on or reach through an organization are listed, most recently pushed first (the latest 200, plus any you have onboarded or mapped). Archived repositories and repositories with issues turned off are left out.
+
+Workgents needs a token with read access to the repositories' issues. It uses the first of:
+
+1. the variable named by `[github] token_env`,
+2. `GH_TOKEN` or `GITHUB_TOKEN`,
+3. `gh auth token`, so if `gh auth status` says you are logged in there is nothing to set up.
+
+The token stays in memory; nothing is written to the config, Keychain or run history.
+
+```toml
+[github]  # optional; only needed to read the token from a custom variable
+token_env = "WORKGENTS_GITHUB_TOKEN"
+```
+
+GitHub concepts map onto the Jira ones like this:
+
+| Workgents | GitHub |
+| --- | --- |
+| Project | Repository, `owner/repo` (shown as the repository name, then the owner) |
+| Ticket | Issue, `owner/repo#42` (shown as `#42`); pull requests are left out |
+| Tree | Sub-issues under their parent issue |
+| Type (`t`) | The issue type (Bug, Feature, Task), else a `bug`, `enhancement`, `epic` or `task` label, else Issue |
+| Status (`c`) | Open → To Do, open and assigned (or labelled `in progress`) → In Progress, closed → Done |
+| Mine (`w`) | Assigned to you |
+| Sprint (`f`) | None; GitHub has no sprints |
+
+Up to 500 issues load per repository and filter, most recently updated first; with more, the list says the results are partial. A launch uses branch `workgents/repo-42`, worktree directory `repo-42` and Rex tab `repo#42`. The agent is told to read the issue with `gh issue view 42 --repo owner/repo`.
+
 ## Onboard Jira projects
 
 The **Projects** screen starts on your **Onboarded** shortlist. Press `b` to browse all visible Jira projects, use `/` to find one, then highlight it and press `o` to add it. Repeat for any other projects and press `b` to return to the shortlist. Press `o` on a project already onboarded to remove it from the shortlist; its mapping, worktrees, and run history are kept.
@@ -123,6 +155,10 @@ base = "origin/main"
 [projects.WEB]
 repo = "~/code/web"
 worktrees = "~/code/worktrees/web"
+
+[projects."skippednote/workgents"]  # a GitHub repository; quote the key
+repo = "~/code/workgents"
+worktrees = "~/code/worktrees/workgents"
 ```
 
 `base` defaults to `HEAD`; Workgents uses the local ref and does not fetch. Relative paths are relative to the config file. Each ticket gets a subdirectory of `worktrees`, and the parent is created if needed. For a launch test with demo data, map the `DEMO` project to a disposable Git repo with at least one commit.
@@ -131,16 +167,16 @@ worktrees = "~/code/worktrees/web"
 
 ```toml
 [agents]
-"Pi (custom)" = ["pi", "--model", "my-model", "Work on Jira ticket {ticket} in {project}."]
+"Pi (custom)" = ["pi", "--model", "my-model", "Work on {issue} in {project}."]
 ```
 
-The executable must be in an absolute directory on `PATH` or specified by absolute path. Arguments support `{project}` and `{ticket}`; they aren't evaluated by a shell. Built-in presets open interactively with the ticket key. Configure Jira access separately in each agent if you want it to read the full ticket, or supply the details in the agent tab. Workgents does not pass its Jira credential to the agent.
+The executable must be in an absolute directory on `PATH` or specified by absolute path. Arguments support `{project}`, `{ticket}` (`APP-42`, `owner/repo#42`) and `{issue}` (`Jira ticket APP-42`, or `GitHub issue owner/repo#42` with the `gh issue view` command to read it); they aren't evaluated by a shell. Built-in presets open interactively with the ticket key. Configure Jira access separately in each agent if you want it to read the full ticket, or supply the details in the agent tab. Workgents does not pass its Jira credential to the agent.
 
 ## Controls
 
 | Screen | Keys |
 | --- | --- |
-| **1 Projects** | `Tab` or `←`/`→` to switch panes, `↑`/`↓` to move, `/` to search, `b` to switch between Onboarded and Browse Jira, `o` to add or remove the selected project, `m` to map its repo, `w` to toggle My issues, `c` to cycle status, `t` to cycle issue type, `f` to cycle sprint/backlog, `F` to reset Jira filters, `Enter` to expand or collapse a branch, `v` to switch Tree/Flat, `Space` to mark issues, `i` to read the selected issue's full summary, `a` to cycle agent, `l` to launch. |
+| **1 Projects** | `Tab` or `←`/`→` to switch panes, `↑`/`↓` to move, `/` to search, `g` to switch between the Jira and GitHub tabs, `b` to switch between Onboarded and Browse, `o` to add or remove the selected project, `m` to map its repo, `w` to toggle My issues, `c` to cycle status, `t` to cycle issue type, `f` to cycle sprint/backlog (Jira only), `F` to reset filters, `Enter` to expand or collapse a branch, `v` to switch Tree/Flat, `Space` to mark issues, `i` to read the selected issue's full summary, `a` to cycle agent, `l` to launch. |
 | **2 Sessions** | View agent runs and their history. `↑`/`↓` to select a run, `PgUp`/`PgDn` for details, `Enter` to focus the tab, `Ctrl+C` to send an interrupt, `x` to close the tab, `a` to choose an agent, `t` to retry an ended run, `d` to remove an ended run's worktree, `D` to remove every finished worktree with nothing unmerged. |
 | **3 Rex** | Control live Rex sessions and tabs tracked by Workgents. `Tab` or `←`/`→` switches panes, `Enter` focuses the selected session or tab, and `x` requests a close. |
 | **Any** | `T` opens the theme picker, `s` opens Jira setup, `r` refreshes the current view, `?` opens help and recent status, and `y` confirms a close (`n` or `Esc` cancels). `q` quits without closing agents (wait for queued actions to finish); `Q` quits immediately. |

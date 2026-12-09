@@ -31,12 +31,29 @@ impl App {
     }
 
     fn draw_project_sidebar(&mut self, frame: &mut Frame<'_>, area: Rect, single_pane: bool) {
-        let title = if self.browse_projects {
-            " Browse Jira "
-        } else {
-            " Onboarded "
+        let t = theme();
+        // Source tabs; clicking the other one presses g.
+        let tab = |source: Source| {
+            let text = format!(" {} ", source.label());
+            if source == self.source {
+                Span::styled(text, t.pill)
+            } else {
+                Span::styled(text, t.muted)
+            }
         };
-        let mut block = panel(title, !self.issue_pane);
+        let title = Line::from(vec![
+            tab(Source::Jira),
+            Span::styled("│", t.faint),
+            tab(Source::GitHub),
+        ]);
+        let jira_width = title.spans[0].width() as u16;
+        let other = if self.source == Source::Jira {
+            Rect::new(area.x + 2 + jira_width, area.y, 8, 1)
+        } else {
+            Rect::new(area.x + 1, area.y, jira_width, 1)
+        };
+        mouse::register_key(other.intersection(area), KeyCode::Char('g'));
+        let mut block = panel_titled(title, !self.issue_pane);
         if single_pane {
             let hint = if area.width >= 30 {
                 " Tab: Issues "
@@ -53,7 +70,6 @@ impl App {
         let list = draft.map_or(&mut self.project_list, |search| &mut search.draft);
         let shown = list.rows.len();
         let mut content = inner;
-        let t = theme();
         if (editing || !list.query.is_empty()) && content.height >= 2 {
             draw_dashboard_line(
                 frame,
@@ -95,16 +111,25 @@ impl App {
                 Span::styled("○ ", t.faint)
             });
             let used = spans.len() * 2;
-            let key = fit_text(&project.key, width.saturating_sub(used).min(11));
+            // GitHub rows lead with the repository name; the owner joins the description.
+            let (key, name) = match project.key.split_once('/') {
+                Some((owner, repo)) if github::valid_repo(&project.key) => {
+                    (repo, format!("{owner} · {}", project.name))
+                }
+                _ => (project.key.as_str(), project.name.clone()),
+            };
+            let key = fit_text(key, width.saturating_sub(used).min(16));
             let remaining = width.saturating_sub(used + Span::raw(&key).width() + 1);
             spans.extend([
                 Span::styled(key, t.accent),
                 Span::raw(" "),
-                Span::styled(fit_text(&project.name, remaining), t.muted),
+                Span::styled(fit_text(&name, remaining), t.muted),
             ]);
             Line::from(spans)
         };
-        let empty = if self.projects_loading {
+        let empty = if self.projects_loading && self.source == Source::GitHub {
+            "Loading repositories…"
+        } else if self.projects_loading {
             "Loading projects…"
         } else if !list.query.trim().is_empty() {
             "No matching projects"
@@ -122,8 +147,15 @@ impl App {
             empty,
             false,
         );
-        let noun = if shown == 1 { "project" } else { "projects" };
-        border_legend(frame, area, &format!("{shown} {noun}"), &[]);
+        // Onboarded or Browse, with the count, in the bottom border.
+        let count = if !self.browse_projects {
+            format!("{shown} onboarded")
+        } else if self.source == Source::GitHub {
+            format!("Browse · {shown} repos")
+        } else {
+            format!("Browse · {shown} projects")
+        };
+        border_legend(frame, area, &count, &[]);
     }
 
     fn draw_issue_table(&mut self, frame: &mut Frame<'_>, area: Rect, single_pane: bool) {
@@ -168,6 +200,7 @@ impl App {
         let mut content = block.inner(area);
         frame.render_widget(block, area);
 
+        let github_project = self.project().is_some_and(|p| github::valid_repo(&p.key));
         let draft = self.search.as_mut().filter(|search| search.issues);
         let editing = draft.is_some();
         let list = draft.map_or(&mut self.issue_list, |search| &mut search.draft);
@@ -211,7 +244,11 @@ impl App {
         let filter = self.issue_query.filter;
         let status = self.issue_query.status;
         let chips = [
-            ("f", filter.label(), filter != IssueFilter::All),
+            if github_project {
+                ("f", "No sprints", false)
+            } else {
+                ("f", filter.label(), filter != IssueFilter::All)
+            },
             (
                 "w",
                 if self.issue_query.mine {
@@ -324,7 +361,7 @@ impl App {
             let note = if self.issues.iter().any(|issue| issue.parent.is_some()) {
                 "parents not in these results"
             } else {
-                "no parent links from Jira"
+                "no parent links"
             };
             format!("{counts} · {note}")
         } else {
@@ -404,7 +441,10 @@ impl IssueColumns {
             } else {
                 Span::raw("  ")
             },
-            Span::styled(format!("{} ", column(&issue.key, self.key)), t.muted),
+            Span::styled(
+                format!("{} ", column(short_key(&issue.key), self.key)),
+                t.muted,
+            ),
         ];
         if self.kind > 0 {
             let name = issue.issue_type.as_deref().unwrap_or_default();
@@ -729,7 +769,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(42, 12))?;
         terminal.draw(|frame| app.draw_projects(frame, frame.area()))?;
         let screen = lines(&terminal).join("\n");
-        assert!(screen.contains("Onboarded"));
+        assert!(screen.contains("Jira │ GitHub"));
         assert!(screen.contains("Tab: Issues"));
         assert!(!screen.contains("Issues ·"));
         assert!(!app.issues_visible);

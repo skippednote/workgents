@@ -25,6 +25,11 @@ mode = "demo"
 # token_env = "ATLASSIAN_MCP_TOKEN"
 # email = "you@example.com"  # Basic API-token auth; omit for a v2 bearer credential.
 
+# GitHub Issues: the GitHub tab on the Projects screen (g switches tabs). The token
+# comes from token_env, then GH_TOKEN or GITHUB_TOKEN, then `gh auth token`.
+# [github]
+# token_env = "WORKGENTS_GITHUB_TOKEN"
+
 [rex]
 # client = "my-mac"  # Rex client label or ID. Optional; useful with several apps connected.
 
@@ -34,14 +39,16 @@ mode = "demo"
 # transparent = false  # true keeps your terminal's background instead of the theme's
 # mouse = true         # false leaves mouse selection to the terminal
 # notify = true        # macOS notification when an agent starts waiting on you
+# source = "jira"      # Projects tab to open on: jira or github (g switches)
 # [ui.colors]          # optional #rrggbb overrides, e.g.
 # accent = "#ebcb8b"
 
-# [projects.DEMO] # Replace DEMO with your Jira project key for live backends.
+# [projects.DEMO] # Replace DEMO with your Jira project key, or "owner/repo" for GitHub.
 # repo = "~/code/arcade"
 # worktrees = "~/code/worktrees/arcade"
 # base = "HEAD" # Or a local ref such as origin/main (Workgents does not fetch).
 
 # [agents]
 # Custom commands are argv arrays, not shell strings. Shell metacharacters are literal.
-# "Pi (custom)" = ["pi", "Work on Jira ticket {ticket}. The project is {project}."]
+# {issue} reads "Jira ticket APP-1" or "GitHub issue owner/repo#1 (read it with gh ...)".
+# "Pi (custom)" = ["pi", "Work on {issue}. The project is {project}."]

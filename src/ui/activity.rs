@@ -243,7 +243,11 @@ fn inspector(run: &Run, snapshot: &Snapshot, now: DateTime<Utc>) -> Vec<Line<'st
         detail(
             "Ticket",
             Span::styled(
-                clean(&format!("{} / {}", run.ticket, run.project)),
+                clean(&if github::valid_repo(&run.project) {
+                    run.ticket.clone()
+                } else {
+                    format!("{} / {}", run.ticket, run.project)
+                }),
                 t.accent,
             ),
         ),
@@ -374,7 +378,7 @@ fn history_row(
         (Some(_), Some((_, label, _))) => label,
         (Some(r), None) => r.state.label(),
     };
-    let ticket = run.map_or("TICKET", |r| r.ticket.as_str());
+    let ticket = run.map_or("TICKET", |r| ticket_label(&r.ticket));
     let (icon, state_style) = if cleaned {
         ("⊖".to_owned(), t.faint)
     } else if let Some((icon, _, style)) = &reported {

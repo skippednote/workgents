@@ -15,6 +15,7 @@ const PROJECTS: &[(&str, &str)] = &[
     ("Tab / ← →", "Switch panes"),
     ("/", "Search focused list"),
     ("Esc", "Clear search / notice"),
+    ("g", "Switch Jira / GitHub"),
     ("b", "Browse / Onboarded"),
     ("o", "Add or remove project"),
     ("m", "Map project repository"),
@@ -22,7 +23,7 @@ const PROJECTS: &[(&str, &str)] = &[
     ("w", "Toggle My issues"),
     ("c", "Cycle status"),
     ("t", "Cycle issue type"),
-    ("F", "Reset Jira filters"),
+    ("F", "Reset filters"),
     ("Enter", "Expand or collapse issue branch"),
     ("v", "Switch between Tree and Flat"),
     ("Space", "Mark an issue"),
@@ -224,7 +225,11 @@ impl App {
             (
                 Page::Projects,
                 "1",
-                if compact { "Jira" } else { "Projects" },
+                if compact {
+                    self.source.label()
+                } else {
+                    "Projects"
+                },
             ),
             (Page::Jobs, "2", if compact { "Sess" } else { "Sessions" }),
             (Page::Rex, "3", "Rex"),
@@ -247,14 +252,14 @@ impl App {
         frame.render_widget(Paragraph::new(left.clone()), row);
 
         // Connection state, active agent, then global keys while they fit.
-        let (dot, dot_style) =
-            if self.jira_connecting || self.jira_restoring || self.projects_loading {
-                (spinner().to_string(), t.warn)
-            } else if self.projects.is_empty() {
-                ("○".into(), t.muted)
-            } else {
-                ("●".into(), t.ok)
-            };
+        let (dot, dot_style) = if self.jira_connecting || self.restoring() || self.projects_loading
+        {
+            (spinner().to_string(), t.warn)
+        } else if self.projects.is_empty() {
+            ("○".into(), t.muted)
+        } else {
+            ("●".into(), t.ok)
+        };
         let waiting = self.snapshot.as_ref().map_or(0, |s| {
             s.agents.values().filter(|agent| agent.needs_you()).count()
         });
@@ -272,16 +277,21 @@ impl App {
         };
         let connection = vec![
             Span::styled(dot, dot_style),
-            Span::styled(format!(" {}", self.jira_config.label()), t.muted),
+            Span::styled(format!(" {}", self.source_label()), t.muted),
         ];
         let agent = vec![
             Span::styled("   agent ", t.faint),
             Span::styled(clean(agent), t.accent),
             Span::raw(" "),
         ];
+        // `s` is Jira setup; on the GitHub tab, offer the way back to Jira instead.
+        let (source_key, source_hint) = match self.source {
+            Source::Jira => ("s", " Setup  "),
+            Source::GitHub => ("g", " Jira  "),
+        };
         let keys = vec![
-            Span::styled("s", t.key),
-            Span::styled(" Jira  ", t.muted),
+            Span::styled(source_key, t.key),
+            Span::styled(source_hint, t.muted),
             Span::styled("T", t.key),
             Span::styled(" Theme  ", t.muted),
             Span::styled("?", t.key),
@@ -437,8 +447,12 @@ impl App {
             &[("Esc", "Back"), ("↑/↓", "Scroll")]
         } else {
             match self.page {
+                Page::Projects if self.projects.is_empty() && self.source == Source::GitHub => {
+                    &[("g", "Jira"), ("r", "Retry"), ("?", "Keys"), ("q", "Quit")]
+                }
                 Page::Projects if self.projects.is_empty() => &[
                     ("s", "Jira setup"),
+                    ("g", "GitHub"),
                     ("r", "Refresh"),
                     ("?", "Keys"),
                     ("q", "Quit"),
@@ -452,12 +466,13 @@ impl App {
                     ("?", "Keys"),
                 ],
                 Page::Projects => &[
+                    ("g", self.source.other().label()),
                     (
                         "b",
                         if self.browse_projects {
                             "Onboarded"
                         } else {
-                            "Browse Jira"
+                            "Browse"
                         },
                     ),
                     (

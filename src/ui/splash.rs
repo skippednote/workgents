@@ -20,7 +20,7 @@ impl App {
             return false;
         };
         let area = frame.area();
-        let settled = !self.jira_restoring && !self.projects_loading && self.snapshot.is_some();
+        let settled = !self.restoring() && !self.projects_loading && self.snapshot.is_some();
         let elapsed = started.elapsed();
         if area.width < 44
             || area.height < 14
@@ -50,7 +50,11 @@ impl App {
         }
         rows.push(None);
         rows.push(Some((
-            Line::styled("Jira issue → git worktree → agent in Rex", t.muted).centered(),
+            Line::styled(
+                "Jira or GitHub issue → git worktree → agent in Rex",
+                t.muted,
+            )
+            .centered(),
             area.x,
             area.width,
         )));
@@ -96,21 +100,36 @@ impl App {
         let failed = |text: &str| ("✗".to_owned(), t.err, clean(text));
         let notice = self.notice.as_ref();
 
-        let jira = if self.jira_restoring {
+        // Only the open Projects tab loads at startup; check that source.
+        let github = self.source == Source::GitHub;
+        let source = if self.restoring() {
             busy("Restoring sign-in from macOS Keychain…")
         } else if self.projects_loading {
-            busy("Loading projects…")
+            busy(if github {
+                "Loading repositories…"
+            } else {
+                "Loading projects…"
+            })
         } else if let Some((true, error)) = notice {
             failed(error)
         } else if !self.projects.is_empty() {
             let count = self.projects.len();
-            let noun = if count == 1 { "project" } else { "projects" };
-            ok(format!("{} · {count} {noun}", self.jira_config.label()))
+            ok(match (github, count) {
+                (true, 1) => "1 repository".into(),
+                (true, _) => format!("{count} repositories"),
+                (false, 1) => format!("{} · 1 project", self.jira_config.label()),
+                (false, _) => format!("{} · {count} projects", self.jira_config.label()),
+            })
         } else {
+            let hint = if github {
+                "No repositories · run gh auth login"
+            } else {
+                "Not connected · press s"
+            };
             (
                 "○".into(),
                 t.muted,
-                notice.map_or_else(|| "Not connected · press s".into(), |(_, text)| clean(text)),
+                notice.map_or_else(|| hint.into(), |(_, text)| clean(text)),
             )
         };
         let rex = match &self.snapshot {
@@ -132,10 +151,14 @@ impl App {
             Some(name) => ok(clean(name)),
             None => failed("No agent preset available"),
         };
-        [("Jira", jira), ("Rex", rex), ("Agent", agent)]
-            .into_iter()
-            .map(|(label, (icon, style, detail))| (icon, style, label, detail))
-            .collect()
+        [
+            (self.source.label(), source),
+            ("Rex", rex),
+            ("Agent", agent),
+        ]
+        .into_iter()
+        .map(|(label, (icon, style, detail))| (icon, style, label, detail))
+        .collect()
     }
 }
 
@@ -188,6 +211,27 @@ mod tests {
         app.splash = Some(Instant::now() - MIN_SPLASH);
         assert!(screen(&mut app, 80, 24).contains("1 Projects"));
         assert!(app.splash.is_none());
+    }
+
+    #[test]
+    fn splash_checks_the_open_projects_tab() {
+        let mut app = App {
+            splash: Some(Instant::now()),
+            source: Source::GitHub,
+            // A Jira sign-in restoring in the background does not hold the GitHub tab.
+            jira_restoring: true,
+            projects_loading: true,
+            ..App::default()
+        };
+        let splash = screen(&mut app, 80, 24);
+        assert!(splash.contains("GitHub Loading repositories…"), "{splash}");
+        assert!(!splash.contains("Keychain"), "{splash}");
+        app.projects_loading = false;
+        app.projects = vec![crate::jira::Project {
+            key: "o/r".into(),
+            name: "r".into(),
+        }];
+        assert!(screen(&mut app, 80, 24).contains("✓ GitHub 1 repository"));
     }
 
     #[test]

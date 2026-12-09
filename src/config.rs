@@ -9,6 +9,7 @@ use std::{
 use toml_edit::{DocumentMut, Item, Table, value};
 
 use crate::{
+    github::{self, GitHubConfig},
     jira::JiraConfig,
     theme::{ThemeName, UiConfig},
 };
@@ -19,6 +20,7 @@ pub const EXAMPLE: &str = include_str!("../workgents.example.toml");
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub jira: JiraConfig,
+    pub github: GitHubConfig,
     pub rex: RexConfig,
     pub ui: UiConfig,
     /// Values replace presets of the same name and add any custom agents.
@@ -69,10 +71,17 @@ impl Config {
                 );
             }
         }
+        const PROMPT: &str = "Work on {issue}. First inspect the repository and ask me for ticket details if you cannot read them.";
         let mut agents = BTreeMap::from([
-            ("Claude".into(), vec!["claude".into(), "--".into(), "Work on Jira ticket {ticket}. First inspect the repository and ask me for ticket details if you cannot read them.".into()]),
-            ("Codex".into(), vec!["codex".into(), "--".into(), "Work on Jira ticket {ticket}. First inspect the repository and ask me for ticket details if you cannot read them.".into()]),
-            ("Pi".into(), vec!["pi".into(), "Work on Jira ticket {ticket}. First inspect the repository and ask me for ticket details if you cannot read them.".into()]),
+            (
+                "Claude".into(),
+                vec!["claude".into(), "--".into(), PROMPT.into()],
+            ),
+            (
+                "Codex".into(),
+                vec!["codex".into(), "--".into(), PROMPT.into()],
+            ),
+            ("Pi".into(), vec!["pi".into(), PROMPT.into()]),
         ]);
         agents.append(&mut config.agents);
         for (name, args) in &agents {
@@ -219,6 +228,57 @@ pub fn save_project_shortlist(path: &Path, projects: &BTreeSet<String>) -> Resul
     })
 }
 
+/// Where projects come from; the Projects panel shows one at a time.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    #[default]
+    Jira,
+    GitHub,
+}
+
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Jira => "jira",
+            Self::GitHub => "github",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Jira => "Jira",
+            Self::GitHub => "GitHub",
+        }
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Jira => Self::GitHub,
+            Self::GitHub => Self::Jira,
+        }
+    }
+}
+
+/// Set `[ui] source`, dropping the `[github] enabled` switch earlier builds wrote.
+pub fn save_source(path: &Path, source: Source) -> Result<()> {
+    update_config(path, |doc| {
+        let ui = doc
+            .entry("ui")
+            .or_insert_with(|| Item::Table(Table::new()))
+            .as_table_mut()
+            .context("[ui] in the config is not a table")?;
+        ui["source"] = value(source.name());
+        if let Some(github) = doc.get_mut("github").and_then(Item::as_table_mut) {
+            github.remove("enabled");
+            if github.is_empty() {
+                doc.remove("github");
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Set `[ui] theme`, keeping the rest of the file (and any `[ui.colors]`) as written.
 pub fn save_theme(path: &Path, theme: ThemeName) -> Result<()> {
     update_config(path, |doc| {
@@ -272,7 +332,12 @@ fn resolve(parent: &Path, path: &Path) -> Result<PathBuf> {
     Ok(parent.join(path))
 }
 
+/// A Jira project key (`APP`) or a GitHub repository (`owner/repo`).
 pub fn valid_project_key(key: &str) -> bool {
+    valid_jira_key(key) || github::valid_repo(key)
+}
+
+fn valid_jira_key(key: &str) -> bool {
     key.len() <= 64
         && key.starts_with(|c: char| c.is_ascii_uppercase())
         && key
@@ -280,11 +345,45 @@ pub fn valid_project_key(key: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
 }
 
+/// `APP-12` in Jira project `APP`, or `owner/repo#12` in GitHub repository `owner/repo`.
 pub fn valid_ticket_key(project: &str, ticket: &str) -> bool {
-    valid_project_key(project)
+    if let Some((repo, _)) = github::split_ticket(ticket) {
+        return repo == project;
+    }
+    valid_jira_key(project)
         && ticket.split_once('-').is_some_and(|(p, n)| {
             p == project && !n.is_empty() && n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit())
         })
+}
+
+/// The ticket as a worktree directory and branch name component. Jira keys are used as
+/// they are; `owner/repo#12` becomes `repo-12`.
+pub fn ticket_slug(ticket: &str) -> String {
+    match github::split_ticket(ticket) {
+        Some((repo, number)) => github::slug(repo, number),
+        None => ticket.to_owned(),
+    }
+}
+
+/// The branch Workgents creates for a ticket.
+pub fn ticket_branch(ticket: &str) -> String {
+    format!("workgents/{}", ticket_slug(ticket))
+}
+
+/// The ticket without its owner, for Rex tabs and narrow columns: `repo#12`.
+pub fn ticket_label(ticket: &str) -> &str {
+    match github::split_ticket(ticket) {
+        Some((repo, _)) => &ticket[repo.find('/').map_or(0, |i| i + 1)..],
+        None => ticket,
+    }
+}
+
+/// How agent prompts refer to the ticket (`{issue}`).
+pub fn ticket_description(ticket: &str) -> String {
+    match github::split_ticket(ticket) {
+        Some((repo, number)) => github::describe(repo, number),
+        None => format!("Jira ticket {ticket}"),
+    }
 }
 
 #[cfg(test)]
@@ -304,6 +403,41 @@ mod tests {
         ] {
             assert!(!valid_ticket_key("PROJ_1", ticket), "{ticket}");
         }
+        assert!(valid_ticket_key("o/r", "o/r#12"));
+        for (project, ticket) in [
+            ("o/r", "o/x#1"),
+            ("o/r", "o/r#"),
+            ("o/r", "o/r-1"),
+            ("O", "o/r#1"),
+        ] {
+            assert!(!valid_ticket_key(project, ticket), "{ticket}");
+        }
+        assert_eq!(ticket_branch("APP-7"), "workgents/APP-7");
+        assert_eq!(ticket_branch("o/.github#7"), "workgents/github-7");
+        assert_eq!(ticket_label("o/r#7"), "r#7");
+        assert_eq!(ticket_label("APP-7"), "APP-7");
+    }
+
+    #[test]
+    fn projects_tab_is_saved_and_old_switch_dropped() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[github]\nenabled = true\n# mine\ntoken_env = 'MY_GH'\n",
+        )?;
+        assert_eq!(Config::load(&path, true)?.ui.source, Source::Jira);
+        save_source(&path, Source::GitHub)?;
+        let config = Config::load(&path, true)?;
+        assert_eq!(config.ui.source, Source::GitHub);
+        assert_eq!(config.github.token_env.as_deref(), Some("MY_GH"));
+        let text = fs::read_to_string(&path)?;
+        assert!(text.contains("# mine") && !text.contains("enabled"));
+
+        fs::write(&path, "[github]\nenabled = true\n")?;
+        save_source(&path, Source::Jira)?;
+        assert!(!fs::read_to_string(&path)?.contains("[github]"));
+        Ok(())
     }
 
     #[test]

@@ -38,6 +38,11 @@ fn push(rect: Rect, hit: Hit) {
     }
 }
 
+/// A click on `rect` presses `code`.
+pub(super) fn register_key(rect: Rect, code: KeyCode) {
+    push(rect, Hit::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+}
+
 pub(super) fn register_row(rect: Rect, list: ListId, index: usize) {
     push(rect, Hit::Row(list, index));
 }

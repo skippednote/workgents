@@ -2,7 +2,7 @@
 name = "workgents"
 version = "0.1.1"
 edition = "2024"
-description = "A terminal dashboard that turns Jira issues into coding-agent sessions in Git worktrees and Rex tabs"
+description = "A terminal dashboard that turns Jira and GitHub issues into coding-agent sessions in Git worktrees and Rex tabs"
 license = "MIT"
 repository = "https://github.com/skippednote/workgents"
 readme = "README.md"

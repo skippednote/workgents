@@ -19,9 +19,11 @@ use zeroize::Zeroizing;
 
 use crate::{
     config::{
-        Config, ProjectConfig, save_jira, save_project, save_project_shortlist, valid_project_key,
-        valid_ticket_key,
+        Config, ProjectConfig, Source, save_jira, save_project, save_project_shortlist,
+        save_source, ticket_branch, ticket_description, ticket_label, ticket_slug,
+        valid_project_key, valid_ticket_key,
     },
+    github::{self, GitHub},
     jira::{IssueListing, IssueQuery, Jira, JiraConfig, Project},
     mcp_oauth, oauth_store,
     rex::{Rex, Session, Window},
@@ -44,7 +46,7 @@ pub enum Action {
     },
     RestoreJira(Result<Option<(Jira, JiraConnection)>, String>),
     ForgetJira,
-    Projects,
+    Projects(Source),
     Issues {
         project: String,
         query: IssueQuery,
@@ -75,6 +77,8 @@ pub enum Action {
     },
     CloseSession(String),
     SaveTheme(crate::theme::ThemeName),
+    /// Remember the Projects tab (`[ui] source`).
+    SaveSource(Source),
     /// Remove a finished run's worktree (and its branch, if merged).
     Cleanup(u64),
     /// `Cleanup` for several runs, reported as one notice.
@@ -89,7 +93,10 @@ pub enum Reply {
     JiraConnection(Result<JiraConnection, String>),
     JiraRestored(Result<Option<JiraConnection>, String>),
     JiraForgotten(Result<(), String>),
-    Projects(Result<Vec<Project>, String>),
+    Projects {
+        source: Source,
+        result: Result<Vec<Project>, String>,
+    },
     Issues {
         project: String,
         query: IssueQuery,
@@ -288,6 +295,7 @@ impl Engine {
         let db = Registry::open(&state_dir)?;
         let mut rex = Rex::new(config.rex.client.clone());
         rex.protect_token_env(config.jira.token_env());
+        rex.protect_token_env(config.github.token_env.as_deref());
         let approved_token_envs = rex.token_envs().clone();
         let (tx, actions) = mpsc::channel();
         let (replies, rx) = mpsc::channel();
@@ -311,6 +319,7 @@ impl Engine {
                     agents_seeded: false,
                     git: BTreeMap::new(),
                     git_due: Instant::now(),
+                    github: None,
                 };
                 worker.run(actions);
             })?;
@@ -457,6 +466,8 @@ struct Worker {
     agents_seeded: bool,
     git: BTreeMap<u64, GitProgress>,
     git_due: Instant,
+    /// Created on first use, so the token is read only when GitHub is on.
+    github: Option<GitHub>,
 }
 
 impl Worker {
@@ -487,6 +498,37 @@ impl Worker {
             Err(e) => (true, format!("{e:#}")),
         };
         self.reply(Reply::Notice { error, text });
+    }
+
+    /// A Jira connection made in setup opens the Jira tab, now and on the next launch.
+    fn remember_jira_tab<T>(&mut self, result: &Result<T, String>) {
+        if result.is_ok()
+            && self.config.ui.source != Source::Jira
+            && save_source(&self.config_path, Source::Jira).is_ok()
+        {
+            self.config.ui.source = Source::Jira;
+        }
+    }
+
+    fn github(&mut self) -> Result<&GitHub> {
+        if self.github.is_none() {
+            self.github = Some(GitHub::new(&self.config.github)?);
+        }
+        Ok(self.github.as_ref().unwrap())
+    }
+
+    /// GitHub repositories, including onboarded or mapped ones the listing missed.
+    fn github_projects(&mut self) -> Result<Vec<Project>> {
+        let known: Vec<String> = self
+            .config
+            .project_shortlist()
+            .into_iter()
+            .chain(self.config.projects.keys().cloned())
+            .collect();
+        let client = self.github()?;
+        client
+            .projects(known.iter().map(String::as_str))
+            .with_context(|| format!("GitHub (token from {})", client.source))
     }
 
     fn switch_jira(
@@ -697,6 +739,7 @@ impl Worker {
                 let result = self
                     .switch_jira(jira, config, token)
                     .map_err(|e| format!("{e:#}"));
+                self.remember_jira_tab(&result);
                 self.reply(Reply::JiraConnection(result));
             }
             Action::BrowserSignIn {
@@ -708,6 +751,7 @@ impl Worker {
                     self.finish_browser_sign_in(jira, config, authorization, &cancelled)
                         .map_err(|error| format!("{error:#}"))
                 });
+                self.remember_jira_tab(&result);
                 self.reply(Reply::JiraConnection(result));
             }
             Action::RestoreJira(result) => {
@@ -731,12 +775,27 @@ impl Worker {
                 .map_err(|error| format!("{error:#}"));
                 self.reply(Reply::JiraForgotten(result));
             }
-            Action::Projects => self.reply(Reply::Projects(
-                jira_call(jira, &self.config, Jira::projects).map_err(|e| format!("{e:#}")),
-            )),
+            Action::Projects(source) => {
+                let result = match source {
+                    Source::Jira => jira_call(jira, &self.config, Jira::projects),
+                    Source::GitHub => self.github_projects(),
+                }
+                .map_err(|e| format!("{e:#}"));
+                self.reply(Reply::Projects { source, result });
+            }
+            Action::SaveSource(source) => match save_source(&self.config_path, source) {
+                Ok(()) => self.config.ui.source = source,
+                Err(error) => {
+                    self.notice(Err(error.context("Could not remember the Projects tab")))
+                }
+            },
             Action::Issues { project, query } => {
-                let result = jira_call(jira, &self.config, |j| j.issues(&project, query))
-                    .map_err(|e| format!("{e:#}"));
+                let result = if github::valid_repo(&project) {
+                    self.github().and_then(|g| g.issues(&project, query))
+                } else {
+                    jira_call(jira, &self.config, |j| j.issues(&project, query))
+                }
+                .map_err(|e| format!("{e:#}"));
                 self.reply(Reply::Issues {
                     project,
                     query,
@@ -884,7 +943,7 @@ impl Worker {
             .context("unknown run")?;
         ensure!(run.cleaned_at.is_none(), "worktree was already removed");
         ensure!(
-            run.branch == format!("workgents/{}", run.ticket),
+            run.branch == ticket_branch(&run.ticket),
             "recorded branch is not a Workgents branch; leaving it alone"
         );
         let attempts: Vec<Run> = self
@@ -959,7 +1018,7 @@ impl Worker {
         agent: &str,
         previous: Option<Run>,
     ) -> Result<()> {
-        ensure!(valid_ticket_key(project, ticket), "invalid Jira ticket key");
+        ensure!(valid_ticket_key(project, ticket), "invalid ticket key");
         ensure!(
             !self
                 .db
@@ -987,16 +1046,18 @@ impl Worker {
         for arg in &mut argv[1..] {
             *arg = arg
                 .replace("{project}", project)
-                .replace("{ticket}", ticket);
+                .replace("{ticket}", ticket)
+                .replace("{issue}", &ticket_description(ticket));
         }
 
         let host_id = self.rex.host_id()?;
         let sessions = self.rex.sessions()?;
         let session = unique_project_session(&sessions, project)?;
         if let Some(session) = session {
+            let tab = ticket_label(ticket);
             ensure!(
-                !self.rex.windows(session)?.iter().any(|w| w.label == ticket),
-                "a tab named {ticket} already exists; close it in Rex before retrying"
+                !self.rex.windows(session)?.iter().any(|w| w.label == tab),
+                "a tab named {tab} already exists; close it in Rex before retrying"
             );
         }
 
@@ -1041,7 +1102,9 @@ impl Worker {
         // Record the timestamp before requesting a tab, so an interrupted RPC can be reconciled.
         self.db.runs.last_mut().unwrap().started_at = Utc::now();
         self.db.save()?;
-        let result = self.rex.launch(session, project, ticket, &work.path, &argv);
+        let result = self
+            .rex
+            .launch(session, project, ticket_label(ticket), &work.path, &argv);
         let run = self.db.runs.last_mut().unwrap();
         match result {
             Ok(created) => {
@@ -1530,7 +1593,7 @@ fn refresh_run(
             .entry(session.session_id.clone())
             .or_insert_with(|| rex.windows(&session.session_id))
         {
-            Ok(tabs) if tabs.iter().any(|w| w.label == run.ticket) => {
+            Ok(tabs) if tabs.iter().any(|w| w.label == ticket_label(&run.ticket)) => {
                 run.state = RunState::Unknown;
                 run.note = Some(
                     "Matching tab exists without a confirmed pane ID; inspect or close it in Rex"
@@ -1619,7 +1682,7 @@ struct Worktree {
 
 impl Worktree {
     fn plan(mapping: &ProjectConfig, ticket: &str, previous: Option<&Run>) -> Result<Self> {
-        let branch = format!("workgents/{ticket}");
+        let branch = ticket_branch(ticket);
         if let Some(previous) = previous {
             ensure!(
                 previous.branch == branch,
@@ -1641,7 +1704,7 @@ impl Worktree {
             .canonicalize()
             .context("resolving worktree root")?;
         Ok(Self {
-            path: root.join(ticket),
+            path: root.join(ticket_slug(ticket)),
             branch,
             reuse: false,
             resume_branch: previous.is_some(),
